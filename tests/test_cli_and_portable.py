@@ -1,0 +1,106 @@
+"""Tests for CLI commands, encrypted PDFs, in-place .bak safety, and portable settings."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pikepdf
+from typer.testing import CliRunner
+
+from pdf_cloner.cli import app
+from pdf_cloner.portable import PortableSettings
+
+runner = CliRunner()
+
+
+def test_cli_inspect_match_transfer_export_import(
+    sample_book_pair: tuple[Path, Path], tmp_path: Path
+) -> None:
+    src, tgt = sample_book_pair
+    out = tmp_path / "cli_out.pdf"
+    map_file = tmp_path / "map.json"
+    bundle = tmp_path / "cli.pdfclone.zip"
+
+    res_ins = runner.invoke(app, ["inspect", str(src)])
+    assert res_ins.exit_code == 0
+    assert "Annotations" in res_ins.stdout
+
+    res_match = runner.invoke(app, ["match", str(src), str(tgt), "-o", str(map_file)])
+    assert res_match.exit_code == 0
+    assert map_file.is_file()
+
+    res_dry = runner.invoke(
+        app, ["transfer", str(src), str(tgt), "-o", str(out), "--offset", "1", "--dry-run"]
+    )
+    assert res_dry.exit_code == 0
+    assert not out.exists()
+
+    res_tx = runner.invoke(
+        app, ["transfer", str(src), str(tgt), "-o", str(out), "--offset", "1"]
+    )
+    assert res_tx.exit_code == 0
+    assert out.is_file()
+
+    res_exp = runner.invoke(app, ["export", str(src), str(bundle)])
+    assert res_exp.exit_code == 0
+    assert bundle.is_file()
+
+    out_imp = tmp_path / "cli_imp.pdf"
+    res_imp = runner.invoke(
+        app, ["import", str(bundle), str(tgt), "-o", str(out_imp), "--offset", "1"]
+    )
+    assert res_imp.exit_code == 0
+    assert out_imp.is_file()
+
+
+def test_cli_in_place_creates_bak_and_encrypted_pdf(
+    sample_book_pair: tuple[Path, Path], tmp_path: Path
+) -> None:
+    src, tgt = sample_book_pair
+    enc_src = tmp_path / "enc_src.pdf"
+    with pikepdf.open(src) as pdf:
+        pdf.save(
+            enc_src,
+            encryption=pikepdf.Encryption(owner="ownerpw", user="userpw", R=4),
+        )
+
+    res = runner.invoke(
+        app,
+        [
+            "transfer",
+            str(enc_src),
+            str(tgt),
+            "--in-place",
+            "--offset",
+            "1",
+            "--source-password",
+            "userpw",
+        ],
+    )
+    assert res.exit_code == 0
+    assert Path(f"{tgt}.bak").is_file()
+
+
+def test_cli_batch_manifest(sample_book_pair: tuple[Path, Path], tmp_path: Path) -> None:
+    src, tgt = sample_book_pair
+    out = tmp_path / "batch_out.pdf"
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps([{"source": str(src), "target": str(tgt), "output": str(out)}]),
+        encoding="utf-8",
+    )
+    res = runner.invoke(app, ["batch", "--manifest", str(manifest), "--auto-match"])
+    assert res.exit_code == 0
+    assert out.is_file()
+
+
+def test_portable_settings_isolation(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("PDF_CLONER_HOME", str(tmp_path))
+    s = PortableSettings(alignment_mode="content_aware", in_place=True)
+    assert s.save() is True
+    cfg = tmp_path / "config" / "settings.json"
+    assert cfg.is_file()
+    loaded = PortableSettings.load()
+    assert loaded.alignment_mode == "content_aware"
+    assert loaded.in_place is True

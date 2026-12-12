@@ -1,0 +1,140 @@
+"""Portable application directory and JSON settings management."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+def get_app_dir() -> Path:
+    """Return the portable application root directory.
+
+    Priority:
+    1. ``PDF_CLONER_HOME`` environment variable (useful for testing/isolation).
+    2. Executable parent directory when frozen via PyInstaller.
+    3. Repository root (3 levels up from ``src/pdf_cloner/portable.py``).
+    """
+    env_home = os.environ.get("PDF_CLONER_HOME")
+    if env_home:
+        return Path(env_home).expanduser().resolve()
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent.parent
+
+
+def get_config_dir() -> Path:
+    """Return the portable ``config`` directory next to the app/executable."""
+    return get_app_dir() / "config"
+
+
+@dataclass
+class PortableSettings:
+    """User preferences persisted in ``<app_dir>/config/settings.json``."""
+
+    last_source_dir: str = ""
+    last_target_dir: str = ""
+    last_output_dir: str = ""
+    last_bundle_dir: str = ""
+    alignment_mode: str = "page_box"
+    unmapped_policy: str = "preserve_unlinked"
+    categories: dict[str, bool] = field(
+        default_factory=lambda: {
+            "outline": True,
+            "links": True,
+            "page_labels": True,
+            "annotations": True,
+            "metadata": False,
+        }
+    )
+    merge_policies: dict[str, str] = field(
+        default_factory=lambda: {
+            "outline": "replace",
+            "links": "merge",
+            "page_labels": "replace",
+            "annotations": "merge",
+            "metadata": "merge",
+        }
+    )
+    in_place: bool = False
+    window_geometry_b64: str = ""
+    splitter_sizes: list[int] = field(default_factory=lambda: [340, 860])
+    recent_sources: list[str] = field(default_factory=list)
+    recent_targets: list[str] = field(default_factory=list)
+
+    @classmethod
+    def config_path(cls) -> Path:
+        """Return the full path to ``settings.json``."""
+        return get_config_dir() / "settings.json"
+
+    @classmethod
+    def load(cls) -> PortableSettings:
+        """Load settings from ``config/settings.json``, returning defaults on any error."""
+        path = cls.config_path()
+        if not path.is_file():
+            return cls()
+        try:
+            raw: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return cls()
+
+        defaults = cls()
+        for key in (
+            "last_source_dir",
+            "last_target_dir",
+            "last_output_dir",
+            "last_bundle_dir",
+            "alignment_mode",
+            "unmapped_policy",
+            "in_place",
+            "window_geometry_b64",
+        ):
+            if key in raw and isinstance(raw[key], type(getattr(defaults, key))):
+                setattr(defaults, key, raw[key])
+
+        if isinstance(raw.get("categories"), dict):
+            for k, v in raw["categories"].items():
+                if k in defaults.categories and isinstance(v, bool):
+                    defaults.categories[k] = v
+
+        if isinstance(raw.get("merge_policies"), dict):
+            for k, v in raw["merge_policies"].items():
+                if k in defaults.merge_policies and isinstance(v, str):
+                    defaults.merge_policies[k] = v
+
+        if isinstance(raw.get("splitter_sizes"), list) and all(
+            isinstance(x, int) for x in raw["splitter_sizes"]
+        ):
+            defaults.splitter_sizes = raw["splitter_sizes"]
+
+        for list_key in ("recent_sources", "recent_targets"):
+            val = raw.get(list_key)
+            if isinstance(val, list):
+                setattr(defaults, list_key, [str(x) for x in val[:10]])
+
+        return defaults
+
+    def save(self) -> bool:
+        """Persist settings to ``config/settings.json``; returns False if directory is read-only."""
+        path = self.config_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = path.with_suffix(".json.tmp")
+            tmp_path.write_text(
+                json.dumps(asdict(self), indent=2),
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, path)
+            return True
+        except OSError:
+            return False
+
+    def record_recent(self, kind: str, file_path: str) -> None:
+        """Record a recently opened source or target path."""
+        attr = "recent_sources" if kind == "source" else "recent_targets"
+        items = [p for p in getattr(self, attr) if p != file_path]
+        items.insert(0, file_path)
+        setattr(self, attr, items[:10])
