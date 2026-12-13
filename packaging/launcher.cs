@@ -29,55 +29,55 @@ namespace PdfClonerLauncher
             bool createNoWindow = false;
             bool usePythonEnv = false;
 
-            string distExe = Path.Combine(rootDir, "dist", "PDFAnnotationCloner", "PDFAnnotationCloner.exe");
+            string srcApp = Path.Combine(rootDir, "src", "pdf_cloner", "gui", "app.py");
             string venvPythonW = Path.Combine(rootDir, ".venv", "Scripts", "pythonw.exe");
             string venvPython = Path.Combine(rootDir, ".venv", "Scripts", "python.exe");
+            string distExe = Path.Combine(rootDir, "dist", "PDFAnnotationCloner", "PDFAnnotationCloner.exe");
 
-            if (File.Exists(distExe))
-            {
-                fileName = distExe;
-                arguments = forwardedArgs;
-            }
-            else if (File.Exists(venvPythonW))
+            bool hasSource = File.Exists(srcApp);
+            string pathPythonW = hasSource ? FindOnPath("pythonw.exe") : null;
+            string pathPython = hasSource ? FindOnPath("python.exe") : null;
+
+            if (hasSource && File.Exists(venvPythonW))
             {
                 fileName = venvPythonW;
                 arguments = CombineModuleArgs(forwardedArgs);
                 usePythonEnv = true;
             }
-            else if (File.Exists(venvPython))
+            else if (hasSource && File.Exists(venvPython))
             {
                 fileName = venvPython;
                 arguments = CombineModuleArgs(forwardedArgs);
                 createNoWindow = true;
                 usePythonEnv = true;
             }
+            else if (hasSource && pathPythonW != null)
+            {
+                fileName = pathPythonW;
+                arguments = CombineModuleArgs(forwardedArgs);
+                usePythonEnv = true;
+            }
+            else if (hasSource && pathPython != null)
+            {
+                fileName = pathPython;
+                arguments = CombineModuleArgs(forwardedArgs);
+                createNoWindow = true;
+                usePythonEnv = true;
+            }
+            else if (File.Exists(distExe))
+            {
+                fileName = distExe;
+                arguments = forwardedArgs;
+            }
             else
             {
-                string pathPythonW = FindOnPath("pythonw.exe");
-                string pathPython = FindOnPath("python.exe");
-                if (pathPythonW != null)
-                {
-                    fileName = pathPythonW;
-                    arguments = CombineModuleArgs(forwardedArgs);
-                    usePythonEnv = true;
-                }
-                else if (pathPython != null)
-                {
-                    fileName = pathPython;
-                    arguments = CombineModuleArgs(forwardedArgs);
-                    createNoWindow = true;
-                    usePythonEnv = true;
-                }
-                else
-                {
-                    MessageBox.Show(
-                        "Could not find dist\\PDFAnnotationCloner\\PDFAnnotationCloner.exe, .venv, or Python on PATH.",
-                        "PDF Annotation Cloner",
-                        MessageBoxButtons.OK,
-                        MessageBoxIcon.Error
-                    );
-                    return 1;
-                }
+                MessageBox.Show(
+                    "Could not find Python (.venv or PATH) to run src\\pdf_cloner\\gui\\app.py, nor dist\\PDFAnnotationCloner\\PDFAnnotationCloner.exe.",
+                    "PDF Annotation Cloner",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error
+                );
+                return 1;
             }
 
             var psi = new ProcessStartInfo
@@ -151,7 +151,7 @@ namespace PdfClonerLauncher
             foreach (string dir in pathEnv.Split(';'))
             {
                 string trimmed = dir.Trim().Trim('"');
-                if (string.IsNullOrEmpty(trimmed))
+                if (string.IsNullOrEmpty(trimmed) || trimmed.IndexOf("\\WindowsApps", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
                     continue;
                 }

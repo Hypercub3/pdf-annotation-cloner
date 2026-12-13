@@ -685,6 +685,16 @@ class BatchJobStatus(str, Enum):
     CANCELLED = "cancelled"
 
 
+class PairMatchKind(str, Enum):
+    """How a source and target file were paired together."""
+
+    EXACT = "exact"
+    NORMALIZED = "normalized"
+    FUZZY = "fuzzy"
+    MANUAL = "manual"
+    UNPAIRED = "unpaired"
+
+
 _BUNDLE_SUFFIXES = (".pdfclone.zip", ".pdfclone.json", ".xfdf")
 
 
@@ -703,6 +713,9 @@ class BatchJob:
     source_password: str = ""
     target_password: str = ""
     in_place_override: bool | None = None
+    pair_match_kind: PairMatchKind = PairMatchKind.MANUAL
+    pair_confidence: float = 1.0
+    pair_pinned: bool = False
 
     # Transient runtime state (not persisted to manifests)
     mapping: PageMapping | None = None
@@ -716,6 +729,21 @@ class BatchJob:
         if self.source_path is None:
             return False
         return self.source_path.name.lower().endswith(_BUNDLE_SUFFIXES)
+
+    def pair_match_summary(self) -> str:
+        """Return a short human-readable badge describing how this pair was matched."""
+        if self.source_path is None or self.target_path is None:
+            return "Unpaired"
+        if self.pair_match_kind == PairMatchKind.MANUAL:
+            return "Manual ★" if self.pair_pinned else "Manual"
+        if self.pair_match_kind == PairMatchKind.EXACT:
+            return "Exact"
+        if self.pair_match_kind == PairMatchKind.NORMALIZED:
+            return "Normalized"
+        if self.pair_match_kind == PairMatchKind.FUZZY:
+            pct = int(round(max(0.0, min(1.0, self.pair_confidence)) * 100))
+            return f"Fuzzy ({pct}%)"
+        return "Unpaired"
 
     def mapping_summary(self) -> str:
         """Return a short human-readable summary of this job's page mapping."""
@@ -752,6 +780,12 @@ class BatchJob:
             data["map_file"] = str(self.map_file)
         if self.in_place_override is not None:
             data["in_place"] = self.in_place_override
+        if self.pair_pinned:
+            data["pair_pinned"] = True
+        if self.pair_match_kind != PairMatchKind.MANUAL:
+            data["pair_match_kind"] = self.pair_match_kind.value
+            if self.pair_match_kind == PairMatchKind.FUZZY:
+                data["pair_confidence"] = round(self.pair_confidence, 4)
         return data
 
     @classmethod
@@ -766,6 +800,11 @@ class BatchJob:
             mode = BatchMappingMode(str(raw_mode))
         except ValueError:
             mode = BatchMappingMode.IDENTITY
+        raw_match = data.get("pair_match_kind", PairMatchKind.MANUAL.value)
+        try:
+            match_kind = PairMatchKind(str(raw_match))
+        except ValueError:
+            match_kind = PairMatchKind.MANUAL
         in_place_val = data.get("in_place")
         return cls(
             source_path=Path(raw_src) if raw_src else None,
@@ -777,6 +816,9 @@ class BatchJob:
             ranges=str(data.get("ranges", "")),
             map_file=Path(raw_map) if raw_map else None,
             in_place_override=bool(in_place_val) if in_place_val is not None else None,
+            pair_match_kind=match_kind,
+            pair_confidence=float(data.get("pair_confidence", 1.0)),
+            pair_pinned=bool(data.get("pair_pinned", False)),
         )
 
 

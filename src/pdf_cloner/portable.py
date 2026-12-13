@@ -65,6 +65,12 @@ class PortableSettings:
     window_geometry_b64: str = ""
     splitter_sizes: list[int] = field(default_factory=lambda: [340, 860])
     queue_splitter_sizes: list[int] = field(default_factory=lambda: [210, 560])
+    left_right_splitter_sizes: list[int] = field(default_factory=lambda: [560, 800])
+    left_vsplitter_sizes: list[int] = field(default_factory=lambda: [420, 280])
+    top_hsplitter_sizes: list[int] = field(default_factory=lambda: [275, 275])
+    include_subfolders_on_drop: bool = True
+    settings_collapsed: bool = False
+    table_column_widths: dict[str, list[int]] = field(default_factory=dict)
     recent_sources: list[str] = field(default_factory=list)
     recent_targets: list[str] = field(default_factory=list)
 
@@ -96,6 +102,8 @@ class PortableSettings:
             "unmapped_policy",
             "in_place",
             "window_geometry_b64",
+            "include_subfolders_on_drop",
+            "settings_collapsed",
         ):
             if key in raw and isinstance(raw[key], type(getattr(defaults, key))):
                 setattr(defaults, key, raw[key])
@@ -110,10 +118,24 @@ class PortableSettings:
                 if k in defaults.merge_policies and isinstance(v, str):
                     defaults.merge_policies[k] = v
 
-        for list_attr in ("splitter_sizes", "queue_splitter_sizes"):
+        for list_attr in (
+            "splitter_sizes",
+            "queue_splitter_sizes",
+            "left_right_splitter_sizes",
+            "left_vsplitter_sizes",
+            "top_hsplitter_sizes",
+        ):
             val = raw.get(list_attr)
             if isinstance(val, list) and all(isinstance(x, int) for x in val):
                 setattr(defaults, list_attr, val)
+
+        raw_widths = raw.get("table_column_widths")
+        if isinstance(raw_widths, dict):
+            cleaned_widths: dict[str, list[int]] = {}
+            for k, v in raw_widths.items():
+                if isinstance(k, str) and isinstance(v, list) and all(isinstance(x, int) for x in v):
+                    cleaned_widths[k] = v
+            defaults.table_column_widths = cleaned_widths
 
         for list_key in ("recent_sources", "recent_targets"):
             val = raw.get(list_key)

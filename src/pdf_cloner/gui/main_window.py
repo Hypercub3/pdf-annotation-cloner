@@ -8,24 +8,25 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QByteArray, Qt, Signal
-from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent
+from PySide6.QtCore import QByteArray, QItemSelectionModel, QPoint, Qt, Signal
+from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QFont
 from PySide6.QtWidgets import (
-    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QFileDialog,
     QFormLayout,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
-    QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QTableWidget,
@@ -44,8 +45,14 @@ from pdf_cloner.appliers import preview_remapped_page_labels
 from pdf_cloner.bundle import ExtractedBundle
 from pdf_cloner.engine import (
     PdfInspection,
+    build_auto_paired_slots,
+    classify_file_pair,
+    collect_dropped_files,
+    is_supported_source_file,
+    is_supported_target_file,
     load_manifest,
     load_mapping_file,
+    norm_path_key,
     save_manifest,
     save_mapping_file,
 )
@@ -53,6 +60,19 @@ from pdf_cloner.extractors import expand_page_labels
 from pdf_cloner.gui.dialogs import FolderPairDialog
 from pdf_cloner.gui.preview_widget import SideBySidePreviewWidget
 from pdf_cloner.gui.resources import load_app_icon
+from pdf_cloner.gui.widgets import (
+    SLOT_INDEX_ROLE,
+    CollapsibleSection,
+    DropGroupBox,
+    FilePoolTable,
+    FlowBar,
+    QueueTableWidget,
+    apply_header_widths,
+    configure_interactive_header,
+    extract_paths_from_mime,
+    get_header_widths,
+    has_external_paths_in_mime,
+)
 from pdf_cloner.gui.workers import (
     AlignPageWorker,
     AutoMatchWorker,
@@ -75,6 +95,7 @@ from pdf_cloner.models import (
     OutlineNode,
     PageLabelRule,
     PageMapping,
+    PairMatchKind,
     TransferCategory,
     TransferOptions,
     TransferReport,
@@ -90,10 +111,18 @@ from pdf_cloner.portable import PortableSettings
 
 _CATEGORY_LABELS = {
     TransferCategory.OUTLINE: "Outline (Bookmarks)",
-    TransferCategory.LINKS: "Links (Internal & URI)",
+    TransferCategory.LINKS: "Links (Internal && URI)",
     TransferCategory.PAGE_LABELS: "Page Labels",
-    TransferCategory.ANNOTATIONS: "Comments & Annotations",
-    TransferCategory.METADATA: "Metadata & Viewer Settings",
+    TransferCategory.ANNOTATIONS: "Comments && Annotations",
+    TransferCategory.METADATA: "Metadata && Viewer Settings",
+}
+
+_CATEGORY_SHORT_LABELS = {
+    TransferCategory.OUTLINE: "Outline",
+    TransferCategory.LINKS: "Links",
+    TransferCategory.PAGE_LABELS: "Labels",
+    TransferCategory.ANNOTATIONS: "Annotations",
+    TransferCategory.METADATA: "Metadata",
 }
 
 _STATUS_DISPLAY = {
@@ -105,33 +134,41 @@ _STATUS_DISPLAY = {
     BatchJobStatus.CANCELLED: ("Cancelled", QColor(230, 120, 20)),
 }
 
+_MATCH_KIND_COLORS = {
+    PairMatchKind.EXACT: QColor(46, 125, 50),
+    PairMatchKind.NORMALIZED: QColor(0, 121, 107),
+    PairMatchKind.FUZZY: QColor(198, 124, 0),
+    PairMatchKind.MANUAL: QColor(21, 101, 192),
+    PairMatchKind.UNPAIRED: QColor(130, 130, 130),
+}
+
 
 class FileDropLineEdit(QLineEdit):
-    """Editable QLineEdit that intercepts file drops instead of inserting file:// URIs."""
+    """Editable QLineEdit that intercepts single or multi-file/folder drops."""
 
     file_dropped = Signal(Path)
+    paths_dropped = Signal(list)  # list[Path]
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # type: ignore[override]
-        if event.mimeData().hasUrls() and any(
-            Path(u.toLocalFile()).is_file() for u in event.mimeData().urls()
-        ):
+        if has_external_paths_in_mime(event.mimeData()):
             event.acceptProposedAction()
             return
         super().dragEnterEvent(event)
 
     def dropEvent(self, event: QDropEvent) -> None:  # type: ignore[override]
-        if event.mimeData().hasUrls():
-            for u in event.mimeData().urls():
-                p = Path(u.toLocalFile())
-                if p.is_file():
-                    self.file_dropped.emit(p)
-                    event.acceptProposedAction()
-                    return
+        paths = extract_paths_from_mime(event.mimeData())
+        if paths:
+            if len(paths) == 1 and paths[0].is_file():
+                self.file_dropped.emit(paths[0])
+            else:
+                self.paths_dropped.emit(paths)
+            event.acceptProposedAction()
+            return
         super().dropEvent(event)
 
 
 class MainWindow(QMainWindow):
-    """Portable PDF Annotation Cloner main window with unified single & batch queue."""
+    """Portable PDF Annotation Cloner main window with Source/Target pools and batch queue."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -139,12 +176,16 @@ class MainWindow(QMainWindow):
         icon = load_app_icon()
         if not icon.isNull():
             self.setWindowIcon(icon)
-        self.resize(1280, 860)
+        self.resize(1380, 880)
         self.setAcceptDrops(True)
 
         self.settings = PortableSettings.load()
 
-        # Queue state
+        # Side-by-side 1-to-1 file slots (None = blank spacer slot) & paired queue state
+        self.source_slots: list[Path | None] = []
+        self.target_slots: list[Path | None] = []
+        self._pinned_pairs: set[tuple[str, str]] = set()
+        self._syncing_scroll: bool = False
         self.jobs: list[BatchJob] = []
         self._current_job_index: int = -1
         self._active_batch_worker: BatchTransferWorker | None = None
@@ -166,6 +207,8 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._apply_settings()
+        self._update_settings_summary()
+        self._refresh_all_file_views()
         self._update_run_actions()
 
     # ------------------------------------------------------------------
@@ -202,87 +245,367 @@ class MainWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         main_layout = QVBoxLayout(central)
+        main_layout.setContentsMargins(6, 6, 6, 6)
 
-        self.main_vsplitter = QSplitter(Qt.Orientation.Vertical)
-        main_layout.addWidget(self.main_vsplitter, 1)
+        # Primary Horizontal Split: Left = File Pools & Paired Queue | Right = Settings & Workspace
+        self.main_hsplitter = QSplitter(Qt.Orientation.Horizontal)
+        self.main_hsplitter.setChildrenCollapsible(False)
+        main_layout.addWidget(self.main_hsplitter, 1)
 
-        # Top: Transfer Queue + Selected Pair Files Bar
-        queue_box = QGroupBox(
-            "Transfer Queue — Single Pair or Batch (Drag & Drop PDFs, Bundles, or 2 Folders)"
+        left_pane = self._build_left_file_pane()
+        right_pane = self._build_right_workspace_pane()
+
+        self.main_hsplitter.addWidget(left_pane)
+        self.main_hsplitter.addWidget(right_pane)
+        self.main_hsplitter.setSizes([580, 780])
+
+        self.statusBar().setMinimumWidth(0)
+        self.statusBar().setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.statusBar().showMessage("Ready — portable config stored in ./config/settings.json")
+
+    @property
+    def source_files(self) -> list[Path]:
+        """Non-empty Source file paths in current slot order."""
+        return [p for p in self.source_slots if p is not None]
+
+    @property
+    def target_files(self) -> list[Path]:
+        """Non-empty Target file paths in current slot order."""
+        return [p for p in self.target_slots if p is not None]
+
+    def _build_left_file_pane(self) -> QWidget:
+        pane = QWidget()
+        pane.setMinimumWidth(260)
+        layout = QVBoxLayout(pane)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+
+        # Top filter & drop-recursion bar (wraps cleanly when pane is narrow)
+        filter_row = FlowBar(margin=0, h_spacing=6, v_spacing=4)
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setPlaceholderText("Filter files or pairs...")
+        self.filter_edit.setClearButtonEnabled(True)
+        self.filter_edit.setMinimumWidth(130)
+        self.filter_edit.setMaximumWidth(240)
+        self.filter_edit.textChanged.connect(self._apply_filters)
+        filter_row.addWidget(self.filter_edit)
+
+        self.chk_unpaired_only = QCheckBox("Unpaired Only")
+        self.chk_unpaired_only.toggled.connect(self._apply_filters)
+        filter_row.addWidget(self.chk_unpaired_only)
+
+        self.chk_recursive_drop = QCheckBox("Include Subfolders")
+        self.chk_recursive_drop.setChecked(True)
+        self.chk_recursive_drop.setToolTip(
+            "When dropping folders into Source or Target boxes, also scan nested subfolders."
         )
-        queue_layout = QVBoxLayout(queue_box)
+        filter_row.addWidget(self.chk_recursive_drop)
+        layout.addWidget(filter_row)
 
-        q_toolbar = QHBoxLayout()
-        self.btn_add_pair = QPushButton("Add Pair")
-        self.btn_add_pair.clicked.connect(self._add_blank_pair)
-        q_toolbar.addWidget(self.btn_add_pair)
+        # Vertical splitter: Top = side-by-side Source & Target boxes | Bottom = Paired Queue
+        self.left_vsplitter = QSplitter(Qt.Orientation.Vertical)
+        self.left_vsplitter.setChildrenCollapsible(False)
+        layout.addWidget(self.left_vsplitter, 1)
 
-        self.btn_add_folders = QPushButton("Add Folders...")
-        self.btn_add_folders.clicked.connect(self._add_folders_dialog)
-        q_toolbar.addWidget(self.btn_add_folders)
+        self.top_hsplitter = QSplitter(Qt.Orientation.Horizontal)
+        self.top_hsplitter.setChildrenCollapsible(False)
 
-        self.btn_load_manifest = QPushButton("Load Manifest...")
-        self.btn_load_manifest.clicked.connect(self._load_manifest_dialog)
-        q_toolbar.addWidget(self.btn_load_manifest)
+        # 1a. Left Box: Source Files
+        self.source_box = DropGroupBox("Source Files (0)")
+        self.source_box.setMinimumWidth(120)
+        self.source_box.files_dropped.connect(lambda paths: self.add_source_files(paths))
+        src_layout = QVBoxLayout(self.source_box)
+        src_layout.setContentsMargins(5, 5, 5, 5)
+        src_layout.setSpacing(4)
 
-        self.btn_save_manifest = QPushButton("Save Manifest...")
-        self.btn_save_manifest.clicked.connect(self._save_manifest_dialog)
-        q_toolbar.addWidget(self.btn_save_manifest)
+        src_bar = FlowBar(margin=0, h_spacing=3, v_spacing=3)
+        self.btn_add_src_files = QPushButton("+ Files")
+        self.btn_add_src_files.setToolTip("Add Source PDFs or Portable Bundles...")
+        self.btn_add_src_files.clicked.connect(self._browse_add_source_files)
+        src_bar.addWidget(self.btn_add_src_files)
 
-        self.btn_set_output_dir = QPushButton("Set Output Folder...")
-        self.btn_set_output_dir.clicked.connect(self._set_batch_output_folder)
-        q_toolbar.addWidget(self.btn_set_output_dir)
+        self.btn_add_src_folder = QPushButton("+ Folder")
+        self.btn_add_src_folder.setToolTip("Add Source Folder...")
+        self.btn_add_src_folder.clicked.connect(self._browse_add_source_folder)
+        src_bar.addWidget(self.btn_add_src_folder)
 
-        self.btn_apply_mapping_all = QPushButton("Apply Mapping to All")
-        self.btn_apply_mapping_all.clicked.connect(self._apply_mapping_to_all)
-        q_toolbar.addWidget(self.btn_apply_mapping_all)
+        self.btn_src_up = QPushButton("▲")
+        self.btn_src_up.setMaximumWidth(28)
+        self.btn_src_up.setToolTip("Move selected Source row(s) up (Alt+Up)")
+        self.btn_src_up.clicked.connect(lambda: self._move_selected_slots("source", -1))
+        src_bar.addWidget(self.btn_src_up)
 
-        self.btn_retry_failed = QPushButton("Retry Failed")
-        self.btn_retry_failed.clicked.connect(
+        self.btn_src_down = QPushButton("▼")
+        self.btn_src_down.setMaximumWidth(28)
+        self.btn_src_down.setToolTip("Move selected Source row(s) down (Alt+Down)")
+        self.btn_src_down.clicked.connect(lambda: self._move_selected_slots("source", 1))
+        src_bar.addWidget(self.btn_src_down)
+
+        self.btn_remove_src = QPushButton("Remove")
+        self.btn_remove_src.setToolTip("Remove selected Source file(s), leaving blank slot(s) (Delete)")
+        self.btn_remove_src.clicked.connect(self._remove_selected_source_files)
+        src_bar.addWidget(self.btn_remove_src)
+
+        self.btn_clear_src = QPushButton("Clear")
+        self.btn_clear_src.clicked.connect(self._clear_source_files)
+        src_bar.addWidget(self.btn_clear_src)
+        src_layout.addWidget(src_bar)
+
+        self.source_pool_table = FilePoolTable(
+            "source",
+            "Drop Source PDFs, Bundles, or Folders here\n(Drag rows to reorder 1:1 pairing)",
+        )
+        self.source_pool_table.setMinimumWidth(100)
+        self.source_pool_table.files_dropped.connect(
+            lambda paths, slot: self.add_source_files(paths, drop_slot=slot)
+        )
+        self.source_pool_table.rows_reordered.connect(
+            lambda slots, ins: self._reorder_slots("source", slots, ins)
+        )
+        self.source_pool_table.cross_box_dropped.connect(
+            lambda other_slot, own_slot: self._on_cross_box_drop("target", other_slot, own_slot)
+        )
+        self.source_pool_table.delete_requested.connect(self._remove_selected_source_files)
+        self.source_pool_table.move_up_requested.connect(
+            lambda: self._move_selected_slots("source", -1)
+        )
+        self.source_pool_table.move_down_requested.connect(
+            lambda: self._move_selected_slots("source", 1)
+        )
+        self.source_pool_table.customContextMenuRequested.connect(
+            self._show_source_pool_context_menu
+        )
+        self.source_pool_table.itemSelectionChanged.connect(self._update_pairing_buttons)
+        self.source_pool_table.cellDoubleClicked.connect(
+            lambda row, _col: self._jump_to_pool_job("source", row)
+        )
+        src_layout.addWidget(self.source_pool_table, 1)
+        self.top_hsplitter.addWidget(self.source_box)
+
+        # 1b. Right Box: Target Files
+        self.target_box = DropGroupBox("Target Files (0)")
+        self.target_box.setMinimumWidth(120)
+        self.target_box.files_dropped.connect(lambda paths: self.add_target_files(paths))
+        tgt_layout = QVBoxLayout(self.target_box)
+        tgt_layout.setContentsMargins(5, 5, 5, 5)
+        tgt_layout.setSpacing(4)
+
+        tgt_bar = FlowBar(margin=0, h_spacing=3, v_spacing=3)
+        self.btn_add_tgt_files = QPushButton("+ Files")
+        self.btn_add_tgt_files.setToolTip("Add Target PDFs...")
+        self.btn_add_tgt_files.clicked.connect(self._browse_add_target_files)
+        tgt_bar.addWidget(self.btn_add_tgt_files)
+
+        self.btn_add_tgt_folder = QPushButton("+ Folder")
+        self.btn_add_tgt_folder.setToolTip("Add Target Folder...")
+        self.btn_add_tgt_folder.clicked.connect(self._browse_add_target_folder)
+        tgt_bar.addWidget(self.btn_add_tgt_folder)
+
+        self.btn_tgt_up = QPushButton("▲")
+        self.btn_tgt_up.setMaximumWidth(28)
+        self.btn_tgt_up.setToolTip("Move selected Target row(s) up (Alt+Up)")
+        self.btn_tgt_up.clicked.connect(lambda: self._move_selected_slots("target", -1))
+        tgt_bar.addWidget(self.btn_tgt_up)
+
+        self.btn_tgt_down = QPushButton("▼")
+        self.btn_tgt_down.setMaximumWidth(28)
+        self.btn_tgt_down.setToolTip("Move selected Target row(s) down (Alt+Down)")
+        self.btn_tgt_down.clicked.connect(lambda: self._move_selected_slots("target", 1))
+        tgt_bar.addWidget(self.btn_tgt_down)
+
+        self.btn_remove_tgt = QPushButton("Remove")
+        self.btn_remove_tgt.setToolTip("Remove selected Target file(s), leaving blank slot(s) (Delete)")
+        self.btn_remove_tgt.clicked.connect(self._remove_selected_target_files)
+        tgt_bar.addWidget(self.btn_remove_tgt)
+
+        self.btn_clear_tgt = QPushButton("Clear")
+        self.btn_clear_tgt.clicked.connect(self._clear_target_files)
+        tgt_bar.addWidget(self.btn_clear_tgt)
+        tgt_layout.addWidget(tgt_bar)
+
+        self.target_pool_table = FilePoolTable(
+            "target",
+            "Drop Target PDFs or Folders here\n(Drag rows to reorder 1:1 pairing)",
+        )
+        self.target_pool_table.setMinimumWidth(100)
+        self.target_pool_table.files_dropped.connect(
+            lambda paths, slot: self.add_target_files(paths, drop_slot=slot)
+        )
+        self.target_pool_table.rows_reordered.connect(
+            lambda slots, ins: self._reorder_slots("target", slots, ins)
+        )
+        self.target_pool_table.cross_box_dropped.connect(
+            lambda other_slot, own_slot: self._on_cross_box_drop("source", other_slot, own_slot)
+        )
+        self.target_pool_table.delete_requested.connect(self._remove_selected_target_files)
+        self.target_pool_table.move_up_requested.connect(
+            lambda: self._move_selected_slots("target", -1)
+        )
+        self.target_pool_table.move_down_requested.connect(
+            lambda: self._move_selected_slots("target", 1)
+        )
+        self.target_pool_table.customContextMenuRequested.connect(
+            self._show_target_pool_context_menu
+        )
+        self.target_pool_table.itemSelectionChanged.connect(self._update_pairing_buttons)
+        self.target_pool_table.cellDoubleClicked.connect(
+            lambda row, _col: self._jump_to_pool_job("target", row)
+        )
+        tgt_layout.addWidget(self.target_pool_table, 1)
+        self.top_hsplitter.addWidget(self.target_box)
+        self.top_hsplitter.setSizes([285, 285])
+
+        # Synchronize vertical scrolling between side-by-side Source and Target boxes
+        self.source_pool_table.verticalScrollBar().valueChanged.connect(
+            self._on_source_scroll_changed
+        )
+        self.target_pool_table.verticalScrollBar().valueChanged.connect(
+            self._on_target_scroll_changed
+        )
+
+        self.left_vsplitter.addWidget(self.top_hsplitter)
+
+        # 2. Bottom Box: Paired Transfer Queue
+        self.queue_box = QGroupBox("Paired Transfer Queue (0)")
+        self.queue_box.setMinimumWidth(200)
+        q_layout = QVBoxLayout(self.queue_box)
+        q_layout.setContentsMargins(6, 6, 6, 6)
+        q_layout.setSpacing(4)
+
+        # Row 1: Pairing controls (wrapping FlowBar)
+        pair_bar = FlowBar(margin=0, h_spacing=4, v_spacing=3)
+        self.btn_auto_pair = QPushButton("Auto-Pair")
+        self.btn_auto_pair.setToolTip(
+            "Reorder Source & Target rows to align best matches (Exact → Normalized → Fuzzy), "
+            "keeping pinned manual pairs and separating unmatched files with blank slots."
+        )
+        self.btn_auto_pair.clicked.connect(self._run_auto_pair_button)
+        pair_bar.addWidget(self.btn_auto_pair)
+
+        self.btn_link_selected = QPushButton("Link Selected")
+        self.btn_link_selected.setToolTip(
+            "Align and pin 1 selected Source file with 1 selected Target file on the same row."
+        )
+        self.btn_link_selected.clicked.connect(self._link_selected_pool_files)
+        pair_bar.addWidget(self.btn_link_selected)
+
+        self.btn_unlink_selected = QPushButton("Unlink")
+        self.btn_unlink_selected.setToolTip(
+            "Separate selected pair(s) into unpaired slots while keeping both files in the boxes."
+        )
+        self.btn_unlink_selected.clicked.connect(self._unlink_selected_queue_jobs)
+        pair_bar.addWidget(self.btn_unlink_selected)
+
+        self.btn_swap_pools = QPushButton("Swap S↔T")
+        self.btn_swap_pools.setToolTip(
+            "Swap all PDFs between Source Files and Target Files (preserving row positions)."
+        )
+        self.btn_swap_pools.clicked.connect(self._swap_source_and_target_pools)
+        pair_bar.addWidget(self.btn_swap_pools)
+
+        self.btn_batch_menu = QPushButton("Batch")
+        batch_menu = QMenu(self)
+        self.act_add_pair = batch_menu.addAction("Add Blank Pair")
+        self.act_add_pair.triggered.connect(self._add_blank_pair)
+        self.act_add_folders = batch_menu.addAction("Add Folder Pairs...")
+        self.act_add_folders.triggered.connect(self._add_folders_dialog)
+        batch_menu.addSeparator()
+        self.act_set_output_dir = batch_menu.addAction("Set Output Folder for All...")
+        self.act_set_output_dir.triggered.connect(self._set_batch_output_folder)
+        self.act_apply_mapping_all = batch_menu.addAction("Apply Active Mapping to All")
+        self.act_apply_mapping_all.triggered.connect(self._apply_mapping_to_all)
+        self.act_retry_failed = batch_menu.addAction("Retry Failed Jobs")
+        self.act_retry_failed.triggered.connect(
             lambda: self._run_transfer(dry_run=False, retry_failed_only=True)
         )
-        q_toolbar.addWidget(self.btn_retry_failed)
+        batch_menu.addSeparator()
+        self.act_load_manifest = batch_menu.addAction("Load Manifest...")
+        self.act_load_manifest.triggered.connect(self._load_manifest_dialog)
+        self.act_save_manifest = batch_menu.addAction("Save Manifest...")
+        self.act_save_manifest.triggered.connect(self._save_manifest_dialog)
+        self.btn_batch_menu.setMenu(batch_menu)
+        pair_bar.addWidget(self.btn_batch_menu)
+        q_layout.addWidget(pair_bar)
 
-        q_toolbar.addStretch()
+        # Row 2: Queue selection, Run toggle & remove controls (wrapping FlowBar)
+        q_bar = FlowBar(margin=0, h_spacing=4, v_spacing=3)
+        self.btn_check_all = QPushButton("Check All")
+        self.btn_check_all.clicked.connect(lambda: self._set_jobs_enabled(all_rows=True, enabled=True))
+        q_bar.addWidget(self.btn_check_all)
+
+        self.btn_uncheck_all = QPushButton("Uncheck All")
+        self.btn_uncheck_all.clicked.connect(lambda: self._set_jobs_enabled(all_rows=True, enabled=False))
+        q_bar.addWidget(self.btn_uncheck_all)
+
+        self.btn_check_selected = QPushButton("Check Selected")
+        self.btn_check_selected.setToolTip("Toggle Run checkbox for all selected queue rows.")
+        self.btn_check_selected.clicked.connect(self._toggle_selected_jobs_enabled)
+        q_bar.addWidget(self.btn_check_selected)
 
         self.btn_remove_job = QPushButton("Remove")
-        self.btn_remove_job.clicked.connect(self._remove_selected_job)
-        q_toolbar.addWidget(self.btn_remove_job)
+        self.btn_remove_job.setToolTip("Remove selected pair(s) from the queue and file boxes.")
+        self.btn_remove_job.clicked.connect(self._remove_selected_jobs)
+        q_bar.addWidget(self.btn_remove_job)
 
         self.btn_clear_jobs = QPushButton("Clear")
         self.btn_clear_jobs.clicked.connect(self._clear_all_jobs)
-        q_toolbar.addWidget(self.btn_clear_jobs)
+        q_bar.addWidget(self.btn_clear_jobs)
+        q_layout.addWidget(q_bar)
 
-        queue_layout.addLayout(q_toolbar)
-
-        self.queue_table = QTableWidget(0, 6)
-        self.queue_table.setHorizontalHeaderLabels(
-            ["Run", "Source", "Target", "Mapping", "Output", "Status"]
-        )
-        self.queue_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.queue_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.queue_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        header = self.queue_table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        self.queue_table = QueueTableWidget()
+        self.queue_table.setMinimumWidth(160)
         self.queue_table.itemChanged.connect(self._on_queue_item_changed)
         self.queue_table.currentCellChanged.connect(self._on_queue_current_cell_changed)
-        queue_layout.addWidget(self.queue_table, 1)
+        self.queue_table.itemSelectionChanged.connect(self._update_pairing_buttons)
+        self.queue_table.delete_requested.connect(self._remove_selected_jobs)
+        self.queue_table.customContextMenuRequested.connect(self._show_queue_context_menu)
+        q_layout.addWidget(self.queue_table, 1)
+
+        self.left_vsplitter.addWidget(self.queue_box)
+        self.left_vsplitter.setSizes([420, 280])
+
+        return pane
+
+    def _on_source_scroll_changed(self, value: int) -> None:
+        if self._syncing_scroll:
+            return
+        self._syncing_scroll = True
+        try:
+            self.target_pool_table.verticalScrollBar().setValue(value)
+        finally:
+            self._syncing_scroll = False
+
+    def _on_target_scroll_changed(self, value: int) -> None:
+        if self._syncing_scroll:
+            return
+        self._syncing_scroll = True
+        try:
+            self.source_pool_table.verticalScrollBar().setValue(value)
+        finally:
+            self._syncing_scroll = False
+
+    def _build_right_workspace_pane(self) -> QWidget:
+        pane = QWidget()
+        pane.setMinimumWidth(280)
+        layout = QVBoxLayout(pane)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
 
         # Selected pair files bar
-        files_form = QFormLayout()
-        files_form.setContentsMargins(0, 4, 0, 0)
+        pair_group = QGroupBox("Selected Pair")
+        files_form = QFormLayout(pair_group)
+        files_form.setContentsMargins(8, 6, 8, 6)
+        files_form.setVerticalSpacing(4)
 
         src_row = QHBoxLayout()
         self.src_edit = FileDropLineEdit()
+        self.src_edit.setMinimumWidth(60)
         self.src_edit.setPlaceholderText("Source PDF or Portable Bundle (.pdfclone.zip / .json / .xfdf)")
         self.src_edit.editingFinished.connect(self._on_source_edit_finished)
         self.src_edit.file_dropped.connect(self.load_source)
-        btn_src = QPushButton("Browse Source...")
+        self.src_edit.paths_dropped.connect(self.add_source_files)
+        btn_src = QPushButton("Browse...")
+        btn_src.setToolTip("Browse Source PDF or Portable Bundle...")
         btn_src.clicked.connect(self._browse_source)
         src_row.addWidget(self.src_edit, 1)
         src_row.addWidget(btn_src)
@@ -290,10 +613,13 @@ class MainWindow(QMainWindow):
 
         tgt_row = QHBoxLayout()
         self.tgt_edit = FileDropLineEdit()
+        self.tgt_edit.setMinimumWidth(60)
         self.tgt_edit.setPlaceholderText("Target PDF (book version to receive customizations)")
         self.tgt_edit.editingFinished.connect(self._on_target_edit_finished)
         self.tgt_edit.file_dropped.connect(self.load_target)
-        btn_tgt = QPushButton("Browse Target...")
+        self.tgt_edit.paths_dropped.connect(self.add_target_files)
+        btn_tgt = QPushButton("Browse...")
+        btn_tgt.setToolTip("Browse Target PDF...")
         btn_tgt.clicked.connect(self._browse_target)
         tgt_row.addWidget(self.tgt_edit, 1)
         tgt_row.addWidget(btn_tgt)
@@ -301,40 +627,39 @@ class MainWindow(QMainWindow):
 
         out_row = QHBoxLayout()
         self.out_edit = QLineEdit()
+        self.out_edit.setMinimumWidth(60)
         self.out_edit.setPlaceholderText("Output PDF (defaults to <target>_cloned.pdf)")
         self.out_edit.editingFinished.connect(self._on_output_edit_finished)
-        btn_out = QPushButton("Browse Output...")
+        btn_out = QPushButton("Browse...")
+        btn_out.setToolTip("Browse Output PDF...")
         btn_out.clicked.connect(self._browse_output)
-        self.chk_in_place = QCheckBox("In-Place (auto .bak)")
+        self.chk_in_place = QCheckBox("In-Place (.bak)")
+        self.chk_in_place.setToolTip("Modify target PDF in-place after creating an automatic .bak backup.")
         self.chk_in_place.toggled.connect(self._on_in_place_toggled)
         out_row.addWidget(self.out_edit, 1)
         out_row.addWidget(btn_out)
         out_row.addWidget(self.chk_in_place)
         files_form.addRow("Output:", out_row)
 
-        queue_layout.addLayout(files_form)
-        self.main_vsplitter.addWidget(queue_box)
+        layout.addWidget(pair_group)
 
-        # Bottom splitter: left config, right 4-tab workspace
-        self.splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.main_vsplitter.addWidget(self.splitter)
-        self.main_vsplitter.setSizes([210, 560])
+        # Compact Collapsible Transfer Settings bar (wraps Alignment below Categories when narrow)
+        self.settings_section = CollapsibleSection("Transfer Settings", collapsed=False)
+        settings_flow = FlowBar(margin=0, h_spacing=10, v_spacing=6)
 
-        # Left panel
-        left_panel = QWidget()
-        left_layout = QVBoxLayout(left_panel)
-        left_layout.setContentsMargins(0, 0, 0, 0)
-
-        cat_group = QGroupBox("Categories & Merge Policy")
-        cat_layout = QVBoxLayout(cat_group)
+        cat_group = QGroupBox("Categories && Merge Policy")
+        cat_grid = QGridLayout(cat_group)
+        cat_grid.setContentsMargins(6, 4, 6, 4)
+        cat_grid.setVerticalSpacing(3)
+        cat_grid.setColumnStretch(0, 1)
+        cat_grid.setColumnStretch(1, 0)
         self.cat_checks: dict[TransferCategory, QCheckBox] = {}
         self.cat_policies: dict[TransferCategory, QComboBox] = {}
 
-        for cat in TransferCategory:
-            row = QHBoxLayout()
+        for r_idx, cat in enumerate(TransferCategory):
             chk = QCheckBox(_CATEGORY_LABELS[cat])
             chk.setChecked(cat != TransferCategory.METADATA)
-            chk.toggled.connect(self._refresh_outline_and_labels_preview)
+            chk.toggled.connect(self._on_transfer_setting_changed)
             combo = QComboBox()
             combo.addItems(["replace", "merge", "skip"])
             combo.setCurrentText(
@@ -342,19 +667,22 @@ class MainWindow(QMainWindow):
                 if cat in {TransferCategory.OUTLINE, TransferCategory.PAGE_LABELS}
                 else "merge"
             )
-            combo.currentTextChanged.connect(self._refresh_outline_and_labels_preview)
-            row.addWidget(chk, 1)
-            row.addWidget(combo)
-            cat_layout.addLayout(row)
+            combo.currentTextChanged.connect(self._on_transfer_setting_changed)
+            cat_grid.addWidget(chk, r_idx, 0)
+            cat_grid.addWidget(combo, r_idx, 1)
             self.cat_checks[cat] = chk
             self.cat_policies[cat] = combo
 
-        left_layout.addWidget(cat_group)
-
-        align_group = QGroupBox("Alignment & Unmapped Handling")
+        align_group = QGroupBox("Alignment && Unmapped Handling")
         align_form = QFormLayout(align_group)
+        align_form.setContentsMargins(6, 4, 6, 4)
+        align_form.setVerticalSpacing(6)
 
         self.align_combo = QComboBox()
+        self.align_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.align_combo.setMinimumContentsLength(18)
         self.align_combo.addItem("Page-Box Proportional (Recommended)", AlignmentMode.PAGE_BOX.value)
         self.align_combo.addItem("Exact 1:1 Coordinates", AlignmentMode.EXACT.value)
         self.align_combo.addItem("Content-Aware Visual Alignment", AlignmentMode.CONTENT_AWARE.value)
@@ -362,38 +690,45 @@ class MainWindow(QMainWindow):
         align_form.addRow("Coordinate Mode:", self.align_combo)
 
         self.unmapped_combo = QComboBox()
+        self.unmapped_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.unmapped_combo.setMinimumContentsLength(18)
         self.unmapped_combo.addItem("Preserve Unlinked Headings", UnmappedPolicy.PRESERVE_UNLINKED.value)
         self.unmapped_combo.addItem("Snap to Nearest Mapped Page", UnmappedPolicy.SNAP_NEAREST.value)
         self.unmapped_combo.addItem("Drop Unmapped Items", UnmappedPolicy.DROP.value)
-        self.unmapped_combo.currentIndexChanged.connect(self._refresh_outline_and_labels_preview)
+        self.unmapped_combo.currentIndexChanged.connect(self._on_transfer_setting_changed)
         align_form.addRow("Unmapped Pages:", self.unmapped_combo)
 
-        left_layout.addWidget(align_group)
+        settings_flow.addWidget(cat_group)
+        settings_flow.addWidget(align_group)
+
+        self.settings_section.set_content_widget(settings_flow)
+        layout.addWidget(self.settings_section)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setVisible(False)
-        left_layout.addWidget(self.progress_bar)
-        left_layout.addStretch()
+        layout.addWidget(self.progress_bar)
 
-        self.splitter.addWidget(left_panel)
-
-        # Right 4-tab workspace
+        # 4-Tab Workspace
         self.tabs = QTabWidget()
-        self.splitter.addWidget(self.tabs)
-        self.splitter.setSizes([350, 890])
+        self.tabs.setUsesScrollButtons(True)
+        self.tabs.setElideMode(Qt.TextElideMode.ElideRight)
+        self.tabs.setMinimumWidth(240)
+        layout.addWidget(self.tabs, 1)
 
         self._build_mapping_tab()
         self._build_preview_tab()
         self._build_outline_labels_tab()
         self._build_report_tab()
 
-        self.statusBar().showMessage("Ready — portable config stored in ./config/settings.json")
+        return pane
 
     def _build_mapping_tab(self) -> None:
         tab = QWidget()
         layout = QVBoxLayout(tab)
 
-        controls = QHBoxLayout()
+        controls = FlowBar(margin=0, h_spacing=4, v_spacing=4)
         btn_ident = QPushButton("1:1 Mapping")
         btn_ident.clicked.connect(self._apply_identity_mapping)
         controls.addWidget(btn_ident)
@@ -408,8 +743,9 @@ class MainWindow(QMainWindow):
 
         controls.addWidget(QLabel("Ranges:"))
         self.ranges_edit = QLineEdit()
+        self.ranges_edit.setMinimumWidth(140)
         self.ranges_edit.setPlaceholderText("e.g. 1-12->1-12, 13-400->15-402")
-        controls.addWidget(self.ranges_edit, 1)
+        controls.addWidget(self.ranges_edit)
         btn_ranges = QPushButton("Apply Ranges")
         btn_ranges.clicked.connect(self._apply_range_mapping)
         controls.addWidget(btn_ranges)
@@ -426,13 +762,13 @@ class MainWindow(QMainWindow):
         btn_load_map.clicked.connect(self._load_mapping_dialog)
         controls.addWidget(btn_load_map)
 
-        layout.addLayout(controls)
+        layout.addWidget(controls)
 
         self.map_table = QTableWidget(0, 6)
         self.map_table.setHorizontalHeaderLabels(
             ["Source Page", "Source Label", "Target Page (1-based, blank=unmapped)", "Target Label", "Confidence", "Method"]
         )
-        self.map_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        configure_interactive_header(self.map_table, [88, 110, 220, 110, 88, 100])
         self.map_table.cellChanged.connect(self._on_map_cell_changed)
         self.map_table.cellDoubleClicked.connect(self._on_map_row_double_clicked)
         layout.addWidget(self.map_table, 1)
@@ -443,28 +779,42 @@ class MainWindow(QMainWindow):
         self.preview_widget = SideBySidePreviewWidget()
         self.preview_widget.compute_align_requested.connect(self._run_align_page)
         self.preview_widget.nudge_changed.connect(self._on_nudge_changed)
-        self.tabs.addTab(self.preview_widget, "2. Visual Preview & Alignment")
+        self.tabs.addTab(self.preview_widget, "2. Visual Preview && Alignment")
 
     def _build_outline_labels_tab(self) -> None:
         tab = QWidget()
-        layout = QHBoxLayout(tab)
+        outer = QVBoxLayout(tab)
+        outer.setContentsMargins(6, 6, 6, 6)
+        split = QSplitter(Qt.Orientation.Horizontal)
+        outer.addWidget(split, 1)
 
-        left = QVBoxLayout()
-        left.addWidget(QLabel("Outline (Bookmarks) Preview — Red = Unmapped Page"))
+        left_w = QWidget()
+        left = QVBoxLayout(left_w)
+        left.setContentsMargins(0, 0, 0, 0)
+        lbl_out = QLabel("Outline (Bookmarks) Preview — Red = Unmapped Page")
+        lbl_out.setMinimumWidth(0)
+        lbl_out.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        left.addWidget(lbl_out)
         self.outline_tree = QTreeWidget()
         self.outline_tree.setHeaderLabels(["Title", "Source Page", "Remapped Target"])
+        configure_interactive_header(self.outline_tree, [240, 90, 115])
         left.addWidget(self.outline_tree, 1)
-        layout.addLayout(left, 1)
+        split.addWidget(left_w)
 
-        right = QVBoxLayout()
-        right.addWidget(QLabel("Page Labels Preview (First 200 Target Pages)"))
+        right_w = QWidget()
+        right = QVBoxLayout(right_w)
+        right.setContentsMargins(0, 0, 0, 0)
+        lbl_pg = QLabel("Page Labels Preview (First 200 Target Pages)")
+        lbl_pg.setMinimumWidth(0)
+        lbl_pg.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        right.addWidget(lbl_pg)
         self.labels_table = QTableWidget(0, 2)
         self.labels_table.setHorizontalHeaderLabels(["Target Page #", "Resulting Label"])
-        self.labels_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        configure_interactive_header(self.labels_table, [110, 160])
         right.addWidget(self.labels_table, 1)
-        layout.addLayout(right, 1)
+        split.addWidget(right_w)
 
-        self.tabs.addTab(tab, "3. Outline & Page Labels")
+        self.tabs.addTab(tab, "3. Outline && Page Labels")
 
     def _build_report_tab(self) -> None:
         tab = QWidget()
@@ -474,7 +824,7 @@ class MainWindow(QMainWindow):
         self.report_table.setHorizontalHeaderLabels(
             ["Category", "Added", "Replaced", "Merged", "Dup Skipped", "Unmapped Skipped", "Snapped"]
         )
-        self.report_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        configure_interactive_header(self.report_table, [120, 75, 80, 75, 95, 125, 80])
         layout.addWidget(self.report_table, 1)
 
         layout.addWidget(QLabel("Transfer Log & Warnings:"))
@@ -482,11 +832,36 @@ class MainWindow(QMainWindow):
         self.log_text.setReadOnly(True)
         layout.addWidget(self.log_text, 1)
 
-        self.tabs.addTab(tab, "4. Dry Run & Log")
+        self.tabs.addTab(tab, "4. Dry Run && Log")
+
+    def _on_transfer_setting_changed(self) -> None:
+        self._update_settings_summary()
+        self._refresh_outline_and_labels_preview()
+
+    def _update_settings_summary(self) -> None:
+        enabled_parts = [
+            f"{_CATEGORY_SHORT_LABELS[c]} ({self.cat_policies[c].currentText()})"
+            for c in TransferCategory
+            if self.cat_checks[c].isChecked()
+        ]
+        cats_txt = ", ".join(enabled_parts) if enabled_parts else "No categories enabled"
+        align_txt = self.align_combo.currentText().split(" (")[0]
+        self.settings_section.set_summary(f"{cats_txt}  |  {align_txt}")
 
     # ------------------------------------------------------------------
     # Settings Persistence
     # ------------------------------------------------------------------
+
+    def _header_width_targets(self) -> dict[str, QTableWidget | QTreeWidget]:
+        return {
+            "source_pool": self.source_pool_table,
+            "target_pool": self.target_pool_table,
+            "queue": self.queue_table,
+            "map": self.map_table,
+            "outline": self.outline_tree,
+            "labels": self.labels_table,
+            "report": self.report_table,
+        }
 
     def _apply_settings(self) -> None:
         for cat, chk in self.cat_checks.items():
@@ -500,16 +875,26 @@ class MainWindow(QMainWindow):
         if uidx >= 0:
             self.unmapped_combo.setCurrentIndex(uidx)
         self.chk_in_place.setChecked(self.settings.in_place)
+        self.chk_recursive_drop.setChecked(self.settings.include_subfolders_on_drop)
+        self.settings_section.set_collapsed(self.settings.settings_collapsed)
+
         if self.settings.window_geometry_b64:
             try:
                 raw = base64.b64decode(self.settings.window_geometry_b64.encode("ascii"))
                 self.restoreGeometry(QByteArray(raw))
             except Exception:  # noqa: BLE001
                 pass
-        if len(self.settings.splitter_sizes) == 2:
-            self.splitter.setSizes(self.settings.splitter_sizes)
-        if len(self.settings.queue_splitter_sizes) == 2:
-            self.main_vsplitter.setSizes(self.settings.queue_splitter_sizes)
+        if len(self.settings.left_right_splitter_sizes) == 2:
+            self.main_hsplitter.setSizes(self.settings.left_right_splitter_sizes)
+        if len(self.settings.left_vsplitter_sizes) == 2:
+            self.left_vsplitter.setSizes(self.settings.left_vsplitter_sizes)
+        if len(self.settings.top_hsplitter_sizes) == 2:
+            self.top_hsplitter.setSizes(self.settings.top_hsplitter_sizes)
+
+        for key, widget in self._header_width_targets().items():
+            saved = self.settings.table_column_widths.get(key)
+            if saved:
+                apply_header_widths(widget, saved)
 
     def _save_settings(self) -> None:
         self.settings.categories = {c.value: chk.isChecked() for c, chk in self.cat_checks.items()}
@@ -519,17 +904,936 @@ class MainWindow(QMainWindow):
         self.settings.alignment_mode = str(self.align_combo.currentData())
         self.settings.unmapped_policy = str(self.unmapped_combo.currentData())
         self.settings.in_place = self.chk_in_place.isChecked()
+        self.settings.include_subfolders_on_drop = self.chk_recursive_drop.isChecked()
+        self.settings.settings_collapsed = self.settings_section.is_collapsed()
         self.settings.window_geometry_b64 = base64.b64encode(
             bytes(self.saveGeometry())
         ).decode("ascii")
-        self.settings.splitter_sizes = self.splitter.sizes()
-        self.settings.queue_splitter_sizes = self.main_vsplitter.sizes()
+        self.settings.left_right_splitter_sizes = self.main_hsplitter.sizes()
+        self.settings.left_vsplitter_sizes = self.left_vsplitter.sizes()
+        self.settings.top_hsplitter_sizes = self.top_hsplitter.sizes()
+        self.settings.table_column_widths = {
+            key: get_header_widths(widget)
+            for key, widget in self._header_width_targets().items()
+        }
         self.settings.save()
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self._save_settings()
         self.preview_widget.close_docs()
         super().closeEvent(event)
+
+    # ------------------------------------------------------------------
+    # Side-by-Side 1-to-1 File Slots & Auto/Manual Pairing
+    # ------------------------------------------------------------------
+
+    def _normalize_slots(self) -> None:
+        """Pad Source and Target slot lists to equal length and trim trailing double-blanks."""
+        n = max(len(self.source_slots), len(self.target_slots))
+        if len(self.source_slots) < n:
+            self.source_slots.extend([None] * (n - len(self.source_slots)))
+        if len(self.target_slots) < n:
+            self.target_slots.extend([None] * (n - len(self.target_slots)))
+        while self.source_slots and self.source_slots[-1] is None and self.target_slots[-1] is None:
+            self.source_slots.pop()
+            self.target_slots.pop()
+
+    def _slots_for_role(self, role: str) -> list[Path | None]:
+        return self.source_slots if role == "source" else self.target_slots
+
+    def _sync_jobs_from_slots(self, *, preserve_draft_job: BatchJob | None = None) -> None:
+        """Rebuild paired queue jobs 1-to-1 from aligned ``(source_slots[i], target_slots[i])`` rows."""
+        self._normalize_slots()
+        cur_job = self._current_job()
+
+        # Index existing jobs by (src_key, tgt_key) queue so duplicate pairs still reuse cleanly
+        existing_by_pair: dict[tuple[str, str], list[BatchJob]] = {}
+        for job in self.jobs:
+            if job.source_path is not None and job.target_path is not None:
+                pk = (norm_path_key(job.source_path), norm_path_key(job.target_path))
+                existing_by_pair.setdefault(pk, []).append(job)
+
+        new_jobs: list[BatchJob] = []
+        for s_path, t_path in zip(self.source_slots, self.target_slots):
+            if s_path is None or t_path is None:
+                continue
+            pk = (norm_path_key(s_path), norm_path_key(t_path))
+            reused_list = existing_by_pair.get(pk)
+            if reused_list:
+                job = reused_list.pop(0)
+                job.source_path = s_path
+                job.target_path = t_path
+                if pk in self._pinned_pairs:
+                    job.pair_pinned = True
+                    job.pair_match_kind = PairMatchKind.MANUAL
+                    job.pair_confidence = 1.0
+                elif not job.pair_pinned:
+                    kind, conf = classify_file_pair(s_path, t_path)
+                    job.pair_match_kind = kind
+                    job.pair_confidence = conf
+                new_jobs.append(job)
+            else:
+                if pk in self._pinned_pairs:
+                    kind, conf, pinned = PairMatchKind.MANUAL, 1.0, True
+                else:
+                    kind, conf = classify_file_pair(s_path, t_path)
+                    pinned = False
+                new_jobs.append(
+                    BatchJob(
+                        source_path=s_path,
+                        target_path=t_path,
+                        pair_match_kind=kind,
+                        pair_confidence=conf,
+                        pair_pinned=pinned,
+                    )
+                )
+
+        if preserve_draft_job is not None and preserve_draft_job not in new_jobs:
+            new_jobs.append(preserve_draft_job)
+
+        self.jobs = new_jobs
+        self._sync_selection_after_jobs_change(cur_job)
+
+    def _add_files_to_slots(
+        self,
+        role: str,
+        paths: list[Path],
+        *,
+        drop_slot: int = -1,
+    ) -> int:
+        own_slots = self._slots_for_role(role)
+        existing_files = [p for p in own_slots if p is not None]
+        added, dups, unsup = collect_dropped_files(
+            paths,
+            role=role,  # type: ignore[arg-type]
+            recursive=self.chk_recursive_drop.isChecked(),
+            existing=existing_files,
+        )
+        if added:
+            self._normalize_slots()
+            if (
+                len(added) == 1
+                and 0 <= drop_slot < len(own_slots)
+                and own_slots[drop_slot] is None
+            ):
+                own_slots[drop_slot] = added[0]
+            else:
+                last_used = -1
+                for idx in range(len(own_slots) - 1, -1, -1):
+                    if own_slots[idx] is not None:
+                        last_used = idx
+                        break
+                insert_pos = last_used + 1
+                for offset, file_path in enumerate(added):
+                    pos = insert_pos + offset
+                    if pos < len(own_slots):
+                        own_slots[pos] = file_path
+                    else:
+                        own_slots.append(file_path)
+
+            if role == "source":
+                self.settings.last_source_dir = str(added[-1].parent)
+            else:
+                self.settings.last_target_dir = str(added[-1].parent)
+            self._sync_jobs_from_slots()
+
+        self._report_add_summary(role, len(added), dups, unsup)
+        return len(added)
+
+    def add_source_files(self, paths: list[Path], *, drop_slot: int = -1) -> int:
+        """Add dropped or browsed files/folders to Source Files without auto-reordering."""
+        return self._add_files_to_slots("source", paths, drop_slot=drop_slot)
+
+    def add_target_files(self, paths: list[Path], *, drop_slot: int = -1) -> int:
+        """Add dropped or browsed files/folders to Target Files without auto-reordering."""
+        return self._add_files_to_slots("target", paths, drop_slot=drop_slot)
+
+    def _report_add_summary(self, role: str, added: int, dups: int, unsup: int) -> None:
+        parts: list[str] = []
+        if added:
+            parts.append(f"Added {added} {role} file(s)")
+        else:
+            parts.append(f"No new {role} files added")
+        skipped: list[str] = []
+        if dups:
+            skipped.append(f"{dups} duplicate(s)")
+        if unsup:
+            skipped.append(f"{unsup} unsupported")
+        if skipped:
+            parts.append(f"skipped {', '.join(skipped)}")
+        parts.append(f"{len(self.jobs)} pair(s) aligned")
+        self.statusBar().showMessage(" — ".join(parts))
+
+    def _browse_add_source_files(self) -> None:
+        start_dir = self.settings.last_source_dir or ""
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Add Source PDFs or Portable Bundles",
+            start_dir,
+            "PDF & Bundles (*.pdf *.pdfclone.zip *.pdfclone.json *.xfdf);;All Files (*.*)",
+        )
+        if files:
+            self.add_source_files([Path(f) for f in files])
+
+    def _browse_add_source_folder(self) -> None:
+        start_dir = self.settings.last_source_dir or ""
+        folder = QFileDialog.getExistingDirectory(self, "Add Source Folder", start_dir)
+        if folder:
+            self.add_source_files([Path(folder)])
+
+    def _browse_add_target_files(self) -> None:
+        start_dir = self.settings.last_target_dir or ""
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Add Target PDFs", start_dir, "PDF Files (*.pdf);;All Files (*.*)"
+        )
+        if files:
+            self.add_target_files([Path(f) for f in files])
+
+    def _browse_add_target_folder(self) -> None:
+        start_dir = self.settings.last_target_dir or ""
+        folder = QFileDialog.getExistingDirectory(self, "Add Target Folder", start_dir)
+        if folder:
+            self.add_target_files([Path(folder)])
+
+    def _remove_selected_slots_as_blanks(self, role: str) -> None:
+        """Replace selected Source or Target slots with blank slots so other pairs stay aligned."""
+        table = self.source_pool_table if role == "source" else self.target_pool_table
+        slots = self._slots_for_role(role)
+        selected_indices = table.selected_slot_indices()
+        if not selected_indices:
+            return
+        removed_count = 0
+        for idx in selected_indices:
+            if 0 <= idx < len(slots) and slots[idx] is not None:
+                slots[idx] = None
+                removed_count += 1
+        self._sync_jobs_from_slots()
+        if removed_count:
+            self.statusBar().showMessage(
+                f"Removed {removed_count} {role} file(s) (replaced with blank slot(s))."
+            )
+
+    def _remove_selected_source_files(self) -> None:
+        self._remove_selected_slots_as_blanks("source")
+
+    def _remove_selected_target_files(self) -> None:
+        self._remove_selected_slots_as_blanks("target")
+
+    def _clear_source_files(self) -> None:
+        if not self.source_files:
+            return
+        self.source_slots = [None] * len(self.source_slots)
+        self._sync_jobs_from_slots()
+        self.statusBar().showMessage("Cleared Source Files.")
+
+    def _clear_target_files(self) -> None:
+        if not self.target_files:
+            return
+        self.target_slots = [None] * len(self.target_slots)
+        self._sync_jobs_from_slots()
+        self.statusBar().showMessage("Cleared Target Files.")
+
+    def _select_pool_slots(self, role: str, slot_indices: list[int]) -> None:
+        table = self.source_pool_table if role == "source" else self.target_pool_table
+        wanted = set(slot_indices)
+        table.blockSignals(True)
+        table.clearSelection()
+        for r in range(table.rowCount()):
+            if table.slot_index_for_row(r) in wanted:
+                table.selectionModel().select(
+                    table.model().index(r, 0),
+                    QItemSelectionModel.SelectionFlag.Select
+                    | QItemSelectionModel.SelectionFlag.Rows,
+                )
+        table.blockSignals(False)
+        self._update_pairing_buttons()
+
+    def _reorder_slots(self, role: str, slot_indices: list[int], insert_before: int) -> None:
+        """Reorder slots within a single box (Source or Target), updating 1-to-1 pairings."""
+        self._normalize_slots()
+        own_slots = self._slots_for_role(role)
+        valid = sorted({i for i in slot_indices if 0 <= i < len(own_slots)})
+        if not valid:
+            return
+
+        moving = [own_slots[i] for i in valid]
+        count_before = sum(1 for i in valid if i < insert_before)
+        remaining = [val for idx, val in enumerate(own_slots) if idx not in set(valid)]
+        target_pos = max(0, min(len(remaining), insert_before - count_before))
+        new_slots = remaining[:target_pos] + moving + remaining[target_pos:]
+
+        if role == "source":
+            self.source_slots = new_slots
+        else:
+            self.target_slots = new_slots
+
+        self._sync_jobs_from_slots()
+        new_selected = list(range(target_pos, target_pos + len(moving)))
+        self._select_pool_slots(role, new_selected)
+        self.statusBar().showMessage(
+            f"Reordered {len(moving)} {role} row(s) — {len(self.jobs)} pair(s) aligned."
+        )
+
+    def _move_selected_slots(self, role: str, delta: int) -> None:
+        """Nudge selected rows up (delta=-1) or down (delta=+1) within one box."""
+        if delta == 0:
+            return
+        self._normalize_slots()
+        table = self.source_pool_table if role == "source" else self.target_pool_table
+        own_slots = self._slots_for_role(role)
+        selected = sorted({i for i in table.selected_slot_indices() if 0 <= i < len(own_slots)})
+        if not selected:
+            return
+
+        if delta < 0:
+            if selected[0] == 0:
+                return
+            for i in selected:
+                own_slots[i - 1], own_slots[i] = own_slots[i], own_slots[i - 1]
+            new_sel = [i - 1 for i in selected]
+        else:
+            if selected[-1] >= len(own_slots) - 1:
+                own_slots.append(None)
+            for i in reversed(selected):
+                own_slots[i + 1], own_slots[i] = own_slots[i], own_slots[i + 1]
+            new_sel = [i + 1 for i in selected]
+
+        self._sync_jobs_from_slots()
+        self._select_pool_slots(role, new_sel)
+
+    def _insert_blank_slot(self, role: str, at_slot: int) -> None:
+        self._normalize_slots()
+        own_slots = self._slots_for_role(role)
+        pos = max(0, min(len(own_slots), at_slot))
+        own_slots.insert(pos, None)
+        self._sync_jobs_from_slots()
+        self.statusBar().showMessage(f"Inserted blank slot in {role} at row {pos + 1}.")
+
+    def _delete_slots_shift_up(self, role: str, slot_indices: list[int]) -> None:
+        self._normalize_slots()
+        own_slots = self._slots_for_role(role)
+        to_remove = sorted({i for i in slot_indices if 0 <= i < len(own_slots)}, reverse=True)
+        if not to_remove:
+            return
+        for idx in to_remove:
+            own_slots.pop(idx)
+        self._sync_jobs_from_slots()
+        self.statusBar().showMessage(
+            f"Deleted {len(to_remove)} {role} slot(s) and shifted rows up."
+        )
+
+    def _compact_blank_slots(self, role: str) -> None:
+        own_slots = self._slots_for_role(role)
+        compacted: list[Path | None] = [p for p in own_slots if p is not None]
+        if role == "source":
+            self.source_slots = compacted
+        else:
+            self.target_slots = compacted
+        self._sync_jobs_from_slots()
+        self.statusBar().showMessage(f"Compacted blank gaps in {role} files.")
+
+    def _on_cross_box_drop(self, dragged_role: str, dragged_slot: int, target_slot: int) -> None:
+        """Align a file dragged from one box onto a specific row of the opposite box."""
+        self._normalize_slots()
+        own_slots = self._slots_for_role(dragged_role)
+        other_slots = self._slots_for_role("target" if dragged_role == "source" else "source")
+        if not (0 <= dragged_slot < len(own_slots)) or own_slots[dragged_slot] is None:
+            return
+        if target_slot < 0:
+            return
+        while len(own_slots) <= target_slot:
+            own_slots.append(None)
+        while len(other_slots) <= target_slot:
+            other_slots.append(None)
+
+        if dragged_slot != target_slot:
+            own_slots[dragged_slot], own_slots[target_slot] = (
+                own_slots[target_slot],
+                own_slots[dragged_slot],
+            )
+
+        s_path = self.source_slots[target_slot]
+        t_path = self.target_slots[target_slot]
+        if s_path is not None and t_path is not None:
+            self._pinned_pairs.add((norm_path_key(s_path), norm_path_key(t_path)))
+        self._sync_jobs_from_slots()
+        self._select_pool_slots(dragged_role, [target_slot])
+        if s_path is not None and t_path is not None:
+            self.statusBar().showMessage(
+                f"Aligned & pinned row {target_slot + 1}: {s_path.name} ↔ {t_path.name}"
+            )
+
+    def _run_auto_pair_button(self) -> None:
+        count = self._run_auto_pair()
+        self.statusBar().showMessage(
+            f"Auto-Pair complete: {count} pair(s) aligned (unmatched files placed in separate rows)."
+        )
+
+    def _run_auto_pair(self) -> int:
+        cur_job = self._current_job()
+        complete_jobs = [
+            j for j in self.jobs if j.source_path is not None and j.target_path is not None
+        ]
+        for j in complete_jobs:
+            if j.source_path is not None and j.target_path is not None:
+                pk = (norm_path_key(j.source_path), norm_path_key(j.target_path))
+                if pk in self._pinned_pairs:
+                    j.pair_pinned = True
+
+        new_src, new_tgt, paired_jobs = build_auto_paired_slots(
+            self.source_slots,
+            self.target_slots,
+            existing_jobs=complete_jobs,
+        )
+        self.source_slots = new_src
+        self.target_slots = new_tgt
+        self.jobs = paired_jobs
+        self._sync_selection_after_jobs_change(cur_job)
+        return len(paired_jobs)
+
+    def _link_selected_pool_files(self) -> None:
+        sel_src = self.source_pool_table.selected_paths()
+        sel_tgt = self.target_pool_table.selected_paths()
+        if len(sel_src) != 1 or len(sel_tgt) != 1:
+            QMessageBox.information(
+                self,
+                "Link Selected",
+                "Select exactly 1 Source file and 1 Target file to align and pin them on the same row.",
+            )
+            return
+        self.link_files(sel_src[0], sel_tgt[0])
+
+    def link_files(self, source_path: Path, target_path: Path) -> BatchJob:
+        """Align ``source_path`` and ``target_path`` onto the same row and pin the pair."""
+        self._normalize_slots()
+        sk = norm_path_key(source_path)
+        tk = norm_path_key(target_path)
+
+        src_idx = next(
+            (i for i, p in enumerate(self.source_slots) if p is not None and norm_path_key(p) == sk),
+            -1,
+        )
+        tgt_idx = next(
+            (i for i, p in enumerate(self.target_slots) if p is not None and norm_path_key(p) == tk),
+            -1,
+        )
+
+        if src_idx < 0 and tgt_idx < 0:
+            self.source_slots.append(source_path)
+            self.target_slots.append(target_path)
+            row_idx = len(self.source_slots) - 1
+        elif src_idx >= 0 and tgt_idx < 0:
+            if self.target_slots[src_idx] is None:
+                self.target_slots[src_idx] = target_path
+                row_idx = src_idx
+            else:
+                # Move displaced target to a separate unpaired slot so it isn't lost
+                displaced = self.target_slots[src_idx]
+                self.target_slots[src_idx] = target_path
+                self.source_slots.append(None)
+                self.target_slots.append(displaced)
+                row_idx = src_idx
+        elif src_idx < 0 and tgt_idx >= 0:
+            if self.source_slots[tgt_idx] is None:
+                self.source_slots[tgt_idx] = source_path
+                row_idx = tgt_idx
+            else:
+                displaced = self.source_slots[tgt_idx]
+                self.source_slots[tgt_idx] = source_path
+                self.source_slots.append(displaced)
+                self.target_slots.append(None)
+                row_idx = tgt_idx
+        else:
+            # Both exist: swap target_slots[tgt_idx] into src_idx so both sit at row src_idx
+            if src_idx != tgt_idx:
+                self.target_slots[src_idx], self.target_slots[tgt_idx] = (
+                    self.target_slots[tgt_idx],
+                    self.target_slots[src_idx],
+                )
+            row_idx = src_idx
+
+        self._pinned_pairs.add((sk, tk))
+        self._sync_jobs_from_slots()
+
+        # Select the newly pinned job in queue
+        found_job: BatchJob | None = None
+        for idx, job in enumerate(self.jobs):
+            if (
+                job.source_path is not None
+                and job.target_path is not None
+                and norm_path_key(job.source_path) == sk
+                and norm_path_key(job.target_path) == tk
+            ):
+                found_job = job
+                self._select_job(idx)
+                break
+        self._select_pool_slots("source", [row_idx])
+        self._select_pool_slots("target", [row_idx])
+        self.statusBar().showMessage(
+            f"Linked & pinned row {row_idx + 1}: {source_path.name} ↔ {target_path.name}"
+        )
+        assert found_job is not None
+        return found_job
+
+    def _unlink_slot_indices(self, slot_indices: list[int]) -> int:
+        """Separate paired slot(s) ``(S, T)`` into ``(S, None)`` and ``(None, T)`` keeping both files."""
+        self._normalize_slots()
+        unlinked = 0
+        appended_targets: list[Path] = []
+        for idx in sorted({i for i in slot_indices if 0 <= i < len(self.source_slots)}):
+            s_path = self.source_slots[idx]
+            t_path = self.target_slots[idx]
+            if s_path is not None and t_path is not None:
+                self._pinned_pairs.discard((norm_path_key(s_path), norm_path_key(t_path)))
+                self.target_slots[idx] = None
+                appended_targets.append(t_path)
+                unlinked += 1
+        for t_path in appended_targets:
+            self.source_slots.append(None)
+            self.target_slots.append(t_path)
+        if unlinked:
+            self._sync_jobs_from_slots()
+        return unlinked
+
+    def _unlink_selected_queue_jobs(self) -> None:
+        rows = self.queue_table.selected_row_indices()
+        if not rows and 0 <= self._current_job_index < len(self.jobs):
+            rows = [self._current_job_index]
+        if not rows:
+            return
+        slot_indices: list[int] = []
+        for r in rows:
+            if 0 <= r < len(self.jobs):
+                slot_idx = self._find_slot_for_job(self.jobs[r])
+                if slot_idx >= 0:
+                    slot_indices.append(slot_idx)
+        count = self._unlink_slot_indices(slot_indices)
+        if count:
+            self.statusBar().showMessage(
+                f"Unlinked {count} pair(s) (files kept in separate unpaired slots)."
+            )
+
+    def _find_slot_for_job(self, job: BatchJob) -> int:
+        if job.source_path is None or job.target_path is None:
+            return -1
+        sk = norm_path_key(job.source_path)
+        tk = norm_path_key(job.target_path)
+        for idx, (s, t) in enumerate(zip(self.source_slots, self.target_slots)):
+            if s is not None and t is not None and norm_path_key(s) == sk and norm_path_key(t) == tk:
+                return idx
+        return -1
+
+    def _swap_source_and_target_pools(self) -> None:
+        if not self.source_slots and not self.target_slots:
+            return
+        self._normalize_slots()
+        new_sources: list[Path | None] = []
+        new_targets: list[Path | None] = []
+        kept_bundles = 0
+        for s_path, t_path in zip(self.source_slots, self.target_slots):
+            if s_path is not None and not is_supported_target_file(s_path):
+                # Portable bundles can only stay in Source
+                kept_bundles += 1
+                new_sources.append(s_path)
+                new_targets.append(None)
+                if t_path is not None:
+                    new_sources.append(t_path)
+                    new_targets.append(None)
+            else:
+                new_sources.append(t_path)
+                new_targets.append(s_path)
+
+        self.source_slots = new_sources
+        self.target_slots = new_targets
+        self._pinned_pairs.clear()
+        self._sync_jobs_from_slots()
+        note = f" ({kept_bundles} bundle(s) kept in Source)" if kept_bundles else ""
+        self.statusBar().showMessage(
+            f"Swapped Source ↔ Target boxes{note} — {len(self.jobs)} pair(s) aligned."
+        )
+
+    def _sync_selection_after_jobs_change(self, previous_job: BatchJob | None) -> None:
+        if previous_job is not None and previous_job in self.jobs:
+            new_idx = self.jobs.index(previous_job)
+            self._current_job_index = new_idx
+            self._refresh_all_file_views()
+            return
+        self._current_job_index = -1
+        self._refresh_all_file_views()
+        if self.jobs:
+            self._select_job(0)
+        else:
+            self._select_job(-1, inspect_files=False)
+
+    def _refresh_all_file_views(self) -> None:
+        self._refresh_pool_tables()
+        self._refresh_queue_table()
+        self._update_pairing_buttons()
+
+    def _job_for_slot(self, slot_idx: int) -> BatchJob | None:
+        if not (0 <= slot_idx < len(self.source_slots)):
+            return None
+        s = self.source_slots[slot_idx]
+        t = self.target_slots[slot_idx]
+        if s is None or t is None:
+            return None
+        sk, tk = norm_path_key(s), norm_path_key(t)
+        for job in self.jobs:
+            if (
+                job.source_path is not None
+                and job.target_path is not None
+                and norm_path_key(job.source_path) == sk
+                and norm_path_key(job.target_path) == tk
+            ):
+                return job
+        return None
+
+    def _refresh_pool_tables(self) -> None:
+        self._normalize_slots()
+        query = self.filter_edit.text().strip().lower()
+        unpaired_only = self.chk_unpaired_only.isChecked()
+        filtering_active = bool(query or unpaired_only)
+
+        self.source_pool_table.set_reorder_enabled(not filtering_active)
+        self.target_pool_table.set_reorder_enabled(not filtering_active)
+
+        # Keep identical row indices between Source and Target boxes even when filtering!
+        visible_slots: list[int] = []
+        for idx, (s_path, t_path) in enumerate(zip(self.source_slots, self.target_slots)):
+            is_paired = s_path is not None and t_path is not None
+            if unpaired_only and is_paired:
+                continue
+            if query:
+                hay = f"{s_path or ''} {t_path or ''}".lower()
+                if query not in hay:
+                    continue
+            visible_slots.append(idx)
+
+        self._populate_slot_table(
+            self.source_pool_table,
+            "source",
+            visible_slots,
+        )
+        self._populate_slot_table(
+            self.target_pool_table,
+            "target",
+            visible_slots,
+        )
+
+        src_count = len(self.source_files)
+        tgt_count = len(self.target_files)
+        src_unpaired = sum(
+            1 for s, t in zip(self.source_slots, self.target_slots) if s is not None and t is None
+        )
+        tgt_unpaired = sum(
+            1 for s, t in zip(self.source_slots, self.target_slots) if t is not None and s is None
+        )
+        self.source_box.setTitle(
+            f"Source Files ({src_count}"
+            + (f", {src_unpaired} unpaired)" if src_unpaired else ")")
+        )
+        self.target_box.setTitle(
+            f"Target Files ({tgt_count}"
+            + (f", {tgt_unpaired} unpaired)" if tgt_unpaired else ")")
+        )
+
+    def _populate_slot_table(
+        self,
+        table: FilePoolTable,
+        role: str,
+        visible_slots: list[int],
+    ) -> None:
+        prev_selected_slots = set(table.selected_slot_indices())
+        own_slots = self.source_slots if role == "source" else self.target_slots
+        other_slots = self.target_slots if role == "source" else self.source_slots
+
+        italic_font = QFont(table.font())
+        italic_font.setItalic(True)
+
+        table.blockSignals(True)
+        table.setRowCount(len(visible_slots))
+        v_labels: list[str] = []
+
+        for table_row, slot_idx in enumerate(visible_slots):
+            v_labels.append(str(slot_idx + 1))
+            own_path = own_slots[slot_idx]
+            other_path = other_slots[slot_idx]
+
+            if own_path is None:
+                name_item = QTableWidgetItem("(blank slot)")
+                name_item.setFont(italic_font)
+                name_item.setForeground(QColor(150, 150, 150))
+                name_item.setData(Qt.ItemDataRole.UserRole, "")
+                name_item.setData(SLOT_INDEX_ROLE, slot_idx)
+                name_item.setToolTip(
+                    f"Blank {role} slot (row {slot_idx + 1}). Drop a file here or drag a row into this slot."
+                )
+
+                match_item = QTableWidgetItem("—")
+                match_item.setForeground(QColor(160, 160, 160))
+                match_item.setToolTip("Empty slot")
+            else:
+                name_item = QTableWidgetItem(own_path.name)
+                name_item.setData(Qt.ItemDataRole.UserRole, str(own_path))
+                name_item.setData(SLOT_INDEX_ROLE, slot_idx)
+                name_item.setToolTip(str(own_path))
+
+                if other_path is not None:
+                    job = self._job_for_slot(slot_idx)
+                    if job is not None:
+                        status_text = job.pair_match_summary()
+                        color = _MATCH_KIND_COLORS.get(job.pair_match_kind)
+                    else:
+                        kind, conf = classify_file_pair(
+                            own_path if role == "source" else other_path,
+                            other_path if role == "source" else own_path,
+                        )
+                        status_text = (
+                            f"Fuzzy ({int(round(conf * 100))}%)"
+                            if kind == PairMatchKind.FUZZY
+                            else kind.value.title()
+                        )
+                        color = _MATCH_KIND_COLORS.get(kind)
+                    status_tip = f"Row {slot_idx + 1} paired with:\n{other_path}"
+                else:
+                    status_text = "Unpaired"
+                    color = _MATCH_KIND_COLORS[PairMatchKind.UNPAIRED]
+                    status_tip = (
+                        f"Row {slot_idx + 1} has no file on the opposite side. "
+                        "Drag a row here, drop a file into the opposite blank slot, or click Auto-Pair."
+                    )
+
+                match_item = QTableWidgetItem(status_text)
+                if color is not None:
+                    match_item.setForeground(color)
+                match_item.setToolTip(status_tip)
+
+            table.setItem(table_row, 0, name_item)
+            table.setItem(table_row, 1, match_item)
+
+            if slot_idx in prev_selected_slots:
+                table.selectionModel().select(
+                    table.model().index(table_row, 0),
+                    QItemSelectionModel.SelectionFlag.Select
+                    | QItemSelectionModel.SelectionFlag.Rows,
+                )
+
+        table.setVerticalHeaderLabels(v_labels)
+        table.blockSignals(False)
+
+    def _jump_to_pool_job(self, role: str, row: int) -> None:
+        table = self.source_pool_table if role == "source" else self.target_pool_table
+        slot_idx = table.slot_index_for_row(row)
+        job = self._job_for_slot(slot_idx)
+        if job is not None and job in self.jobs:
+            self._select_job(self.jobs.index(job))
+
+    def _apply_filters(self) -> None:
+        self._refresh_pool_tables()
+        self._apply_queue_row_filter_only()
+        self._update_pairing_buttons()
+
+    def _update_pairing_buttons(self) -> None:
+        busy = self._active_batch_worker is not None
+        filtering = bool(self.filter_edit.text().strip() or self.chk_unpaired_only.isChecked())
+        sel_src_paths = self.source_pool_table.selected_paths()
+        sel_tgt_paths = self.target_pool_table.selected_paths()
+        sel_src_slots = self.source_pool_table.selected_slot_indices()
+        sel_tgt_slots = self.target_pool_table.selected_slot_indices()
+        sel_queue = self.queue_table.selected_row_indices()
+
+        self.btn_remove_src.setEnabled(not busy and bool(sel_src_paths))
+        self.btn_clear_src.setEnabled(not busy and bool(self.source_files))
+        self.btn_src_up.setEnabled(not busy and not filtering and bool(sel_src_slots))
+        self.btn_src_down.setEnabled(not busy and not filtering and bool(sel_src_slots))
+
+        self.btn_remove_tgt.setEnabled(not busy and bool(sel_tgt_paths))
+        self.btn_clear_tgt.setEnabled(not busy and bool(self.target_files))
+        self.btn_tgt_up.setEnabled(not busy and not filtering and bool(sel_tgt_slots))
+        self.btn_tgt_down.setEnabled(not busy and not filtering and bool(sel_tgt_slots))
+
+        self.btn_auto_pair.setEnabled(not busy and bool(self.source_files) and bool(self.target_files))
+        self.btn_link_selected.setEnabled(
+            not busy and len(sel_src_paths) == 1 and len(sel_tgt_paths) == 1
+        )
+        self.btn_unlink_selected.setEnabled(not busy and bool(sel_queue))
+        self.btn_swap_pools.setEnabled(
+            not busy and (bool(self.source_files) or bool(self.target_files))
+        )
+        self.btn_remove_job.setEnabled(not busy and bool(sel_queue))
+        self.btn_check_selected.setEnabled(not busy and bool(sel_queue))
+
+    # ------------------------------------------------------------------
+    # Context Menus & Explorer Reveal
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _reveal_in_explorer(path: Path | None) -> None:
+        if path is None:
+            return
+        if os.name == "nt":
+            if path.exists():
+                subprocess.Popen(["explorer", "/select,", str(path)])
+            elif path.parent.exists():
+                os.startfile(str(path.parent))  # type: ignore[attr-defined]
+        else:
+            folder = path.parent if path.is_file() else path
+            if folder.exists():
+                subprocess.Popen(["xdg-open", str(folder)])
+
+    def _show_source_pool_context_menu(self, pos: QPoint) -> None:
+        self._show_pool_context_menu("source", self.source_pool_table, pos)
+
+    def _show_target_pool_context_menu(self, pos: QPoint) -> None:
+        self._show_pool_context_menu("target", self.target_pool_table, pos)
+
+    def _show_pool_context_menu(self, role: str, table: FilePoolTable, pos: QPoint) -> None:
+        row = table.rowAt(pos.y())
+        if row >= 0 and row not in table.selected_row_indices():
+            table.selectRow(row)
+        selected_slots = table.selected_slot_indices()
+        if not selected_slots:
+            return
+        selected_paths = table.selected_paths()
+
+        menu = QMenu(self)
+        other_table = self.target_pool_table if role == "source" else self.source_pool_table
+        other_files = self.target_files if role == "source" else self.source_files
+        filtering = bool(self.filter_edit.text().strip() or self.chk_unpaired_only.isChecked())
+
+        if len(selected_paths) == 1:
+            own_path = selected_paths[0]
+            other_sel = other_table.selected_paths()
+            if len(other_sel) == 1:
+                other_p = other_sel[0]
+                act_quick = menu.addAction(f"Link with selected: {other_p.name}")
+                act_quick.triggered.connect(
+                    lambda _c=False, a=own_path, b=other_p: (
+                        self.link_files(a, b) if role == "source" else self.link_files(b, a)
+                    )
+                )
+
+            if other_files:
+                link_menu = menu.addMenu("Link with...")
+                for cand in other_files[:40]:
+                    act = link_menu.addAction(cand.name)
+                    act.triggered.connect(
+                        lambda _c=False, a=own_path, b=cand: (
+                            self.link_files(a, b) if role == "source" else self.link_files(b, a)
+                        )
+                    )
+
+        has_paired = any(
+            0 <= idx < len(self.source_slots)
+            and self.source_slots[idx] is not None
+            and self.target_slots[idx] is not None
+            for idx in selected_slots
+        )
+        if has_paired:
+            act_unlink = menu.addAction("Unlink Pair(s)")
+            act_unlink.triggered.connect(lambda: self._unlink_slot_indices(selected_slots))
+
+        if not filtering:
+            menu.addSeparator()
+            act_up = menu.addAction("Move Up (Alt+Up)")
+            act_up.triggered.connect(lambda: self._move_selected_slots(role, -1))
+            act_down = menu.addAction("Move Down (Alt+Down)")
+            act_down.triggered.connect(lambda: self._move_selected_slots(role, 1))
+            act_ins = menu.addAction("Insert Blank Slot Above")
+            act_ins.triggered.connect(lambda: self._insert_blank_slot(role, selected_slots[0]))
+            act_shift = menu.addAction(f"Delete Slot(s) & Shift Up ({len(selected_slots)})")
+            act_shift.triggered.connect(lambda: self._delete_slots_shift_up(role, selected_slots))
+            if any(p is None for p in self._slots_for_role(role)):
+                act_compact = menu.addAction("Compact (Remove Blank Gaps)")
+                act_compact.triggered.connect(lambda: self._compact_blank_slots(role))
+
+        if len(selected_paths) == 1:
+            menu.addSeparator()
+            act_reveal = menu.addAction("Reveal in Explorer")
+            act_reveal.triggered.connect(lambda: self._reveal_in_explorer(selected_paths[0]))
+
+        if selected_paths:
+            menu.addSeparator()
+            act_rem = menu.addAction(f"Remove File(s) — Leave Blank Slot ({len(selected_paths)})")
+            act_rem.triggered.connect(lambda: self._remove_selected_slots_as_blanks(role))
+
+        menu.exec(table.viewport().mapToGlobal(pos))
+
+    def _show_queue_context_menu(self, pos: QPoint) -> None:
+        row = self.queue_table.rowAt(pos.y())
+        if row >= 0 and row not in self.queue_table.selected_row_indices():
+            self.queue_table.selectRow(row)
+        rows = self.queue_table.selected_row_indices()
+        if not rows:
+            return
+
+        menu = QMenu(self)
+        act_enable = menu.addAction(f"Enable Selected ({len(rows)})")
+        act_enable.triggered.connect(lambda: self._set_jobs_enabled(rows=rows, enabled=True))
+        act_disable = menu.addAction(f"Disable Selected ({len(rows)})")
+        act_disable.triggered.connect(lambda: self._set_jobs_enabled(rows=rows, enabled=False))
+
+        menu.addSeparator()
+        any_unpinned = any(not self.jobs[r].pair_pinned for r in rows if 0 <= r < len(self.jobs))
+        act_pin = menu.addAction("Pin / Lock Pair(s)" if any_unpinned else "Unpin Pair(s)")
+        act_pin.triggered.connect(lambda: self._set_jobs_pinned(rows, pinned=any_unpinned))
+
+        if len(rows) == 1:
+            job = self.jobs[rows[0]]
+            menu.addSeparator()
+            if job.source_path is not None:
+                act_rs = menu.addAction("Reveal Source in Explorer")
+                act_rs.triggered.connect(lambda: self._reveal_in_explorer(job.source_path))
+            if job.target_path is not None:
+                act_rt = menu.addAction("Reveal Target in Explorer")
+                act_rt.triggered.connect(lambda: self._reveal_in_explorer(job.target_path))
+
+        menu.addSeparator()
+        act_unlink = menu.addAction(f"Unlink Selected ({len(rows)}) — Keep Files")
+        act_unlink.triggered.connect(self._unlink_selected_queue_jobs)
+        act_rem = menu.addAction(f"Remove Selected Pair(s) ({len(rows)})")
+        act_rem.triggered.connect(self._remove_selected_jobs)
+
+        menu.exec(self.queue_table.viewport().mapToGlobal(pos))
+
+    def _set_jobs_pinned(self, rows: list[int], *, pinned: bool) -> None:
+        for r in rows:
+            if 0 <= r < len(self.jobs):
+                job = self.jobs[r]
+                job.pair_pinned = pinned
+                if job.source_path is not None and job.target_path is not None:
+                    pk = (norm_path_key(job.source_path), norm_path_key(job.target_path))
+                    if pinned:
+                        self._pinned_pairs.add(pk)
+                        job.pair_match_kind = PairMatchKind.MANUAL
+                        job.pair_confidence = 1.0
+                    else:
+                        self._pinned_pairs.discard(pk)
+                        kind, conf = classify_file_pair(job.source_path, job.target_path)
+                        job.pair_match_kind = kind
+                        job.pair_confidence = conf
+        self._refresh_all_file_views()
+
+    def _set_jobs_enabled(
+        self,
+        *,
+        rows: list[int] | None = None,
+        all_rows: bool = False,
+        enabled: bool,
+    ) -> None:
+        target_rows = list(range(len(self.jobs))) if all_rows else (rows or [])
+        for r in target_rows:
+            if 0 <= r < len(self.jobs):
+                self.jobs[r].enabled = enabled
+        self._refresh_queue_table()
+
+    def _toggle_selected_jobs_enabled(self) -> None:
+        rows = self.queue_table.selected_row_indices()
+        if not rows:
+            return
+        # If any selected row is unchecked, check them all; otherwise uncheck them all
+        any_unchecked = any(not self.jobs[r].enabled for r in rows if 0 <= r < len(self.jobs))
+        self._set_jobs_enabled(rows=rows, enabled=any_unchecked)
 
     # ------------------------------------------------------------------
     # Queue Management
@@ -551,14 +1855,39 @@ class MainWindow(QMainWindow):
         return job
 
     def _refresh_queue_table(self) -> None:
+        prev_selected = set(self.queue_table.selected_row_indices())
         self.queue_table.blockSignals(True)
         self.queue_table.setRowCount(len(self.jobs))
         for row, job in enumerate(self.jobs):
             self._populate_queue_row(row, job)
         if 0 <= self._current_job_index < len(self.jobs):
             self.queue_table.setCurrentCell(self._current_job_index, 1)
+        for r in prev_selected:
+            if 0 <= r < len(self.jobs):
+                self.queue_table.selectionModel().select(
+                    self.queue_table.model().index(r, 0),
+                    QItemSelectionModel.SelectionFlag.Select
+                    | QItemSelectionModel.SelectionFlag.Rows,
+                )
         self.queue_table.blockSignals(False)
+        self.queue_box.setTitle(f"Paired Transfer Queue ({len(self.jobs)})")
+        self._apply_queue_row_filter_only()
         self._update_run_actions()
+
+    def _apply_queue_row_filter_only(self) -> None:
+        query = self.filter_edit.text().strip().lower()
+        unpaired_only = self.chk_unpaired_only.isChecked()
+        for row, job in enumerate(self.jobs):
+            hidden = False
+            if unpaired_only and job.source_path is not None and job.target_path is not None:
+                hidden = True
+            elif query:
+                src_s = str(job.source_path or "").lower()
+                tgt_s = str(job.target_path or "").lower()
+                match_s = job.pair_match_summary().lower()
+                if query not in src_s and query not in tgt_s and query not in match_s:
+                    hidden = True
+            self.queue_table.setRowHidden(row, hidden)
 
     def _populate_queue_row(self, row: int, job: BatchJob) -> None:
         chk_item = QTableWidgetItem()
@@ -580,6 +1909,15 @@ class MainWindow(QMainWindow):
         tgt_item = QTableWidgetItem(tgt_text)
         if job.target_path:
             tgt_item.setToolTip(str(job.target_path))
+
+        match_item = QTableWidgetItem(job.pair_match_summary())
+        match_color = _MATCH_KIND_COLORS.get(job.pair_match_kind)
+        if job.source_path is None or job.target_path is None:
+            match_color = _MATCH_KIND_COLORS[PairMatchKind.UNPAIRED]
+        if match_color is not None:
+            match_item.setForeground(match_color)
+        if job.pair_pinned:
+            match_item.setToolTip("Pinned manual pair (preserved when re-running Auto-Pair).")
 
         map_item = QTableWidgetItem(job.mapping_summary())
 
@@ -612,9 +1950,10 @@ class MainWindow(QMainWindow):
         self.queue_table.setItem(row, 0, chk_item)
         self.queue_table.setItem(row, 1, src_item)
         self.queue_table.setItem(row, 2, tgt_item)
-        self.queue_table.setItem(row, 3, map_item)
-        self.queue_table.setItem(row, 4, out_item)
-        self.queue_table.setItem(row, 5, status_item)
+        self.queue_table.setItem(row, 3, match_item)
+        self.queue_table.setItem(row, 4, map_item)
+        self.queue_table.setItem(row, 5, out_item)
+        self.queue_table.setItem(row, 6, status_item)
 
     def _refresh_queue_row(self, row: int) -> None:
         if not (0 <= row < len(self.jobs)):
@@ -759,12 +2098,20 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Added {len(new_jobs)} pair(s) to queue.")
 
     def add_jobs(self, new_jobs: list[BatchJob]) -> None:
-        """Append ``new_jobs`` to the queue and select the first new row if needed."""
+        """Append ``new_jobs`` as aligned rows in Source/Target slots and the queue."""
         if not new_jobs:
             return
+        self._normalize_slots()
         start_idx = len(self.jobs)
+        for job in new_jobs:
+            self.source_slots.append(job.source_path)
+            self.target_slots.append(job.target_path)
+            if job.pair_pinned and job.source_path is not None and job.target_path is not None:
+                self._pinned_pairs.add(
+                    (norm_path_key(job.source_path), norm_path_key(job.target_path))
+                )
         self.jobs.extend(new_jobs)
-        self._refresh_queue_table()
+        self._refresh_all_file_views()
         if self._current_job_index < 0:
             self._select_job(start_idx)
 
@@ -783,8 +2130,15 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Manifest Error", str(exc))
             return
         self.jobs = loaded
+        self.source_slots = [j.source_path for j in self.jobs]
+        self.target_slots = [j.target_path for j in self.jobs]
+        self._pinned_pairs = {
+            (norm_path_key(j.source_path), norm_path_key(j.target_path))
+            for j in self.jobs
+            if j.pair_pinned and j.source_path is not None and j.target_path is not None
+        }
         self._current_job_index = -1
-        self._refresh_queue_table()
+        self._refresh_all_file_views()
         if self.jobs:
             self._select_job(0)
         else:
@@ -852,22 +2206,44 @@ class MainWindow(QMainWindow):
             f"Applied mapping mode '{cur.mapping_summary()}' to all enabled jobs."
         )
 
-    def _remove_selected_job(self) -> None:
-        row = self._current_job_index
-        if not (0 <= row < len(self.jobs)):
-            return
-        self.jobs.pop(row)
+    def _remove_selected_jobs(self) -> None:
+        rows = self.queue_table.selected_row_indices()
+        if not rows:
+            if 0 <= self._current_job_index < len(self.jobs):
+                rows = [self._current_job_index]
+            else:
+                return
+        first_removed = rows[0]
+        for r in reversed(rows):
+            if 0 <= r < len(self.jobs):
+                job = self.jobs.pop(r)
+                slot_idx = self._find_slot_for_job(job)
+                if slot_idx >= 0:
+                    self.source_slots[slot_idx] = None
+                    self.target_slots[slot_idx] = None
+                if job.source_path is not None and job.target_path is not None:
+                    self._pinned_pairs.discard(
+                        (norm_path_key(job.source_path), norm_path_key(job.target_path))
+                    )
+        self._normalize_slots()
         self._current_job_index = -1
-        self._refresh_queue_table()
+        self._refresh_all_file_views()
         if self.jobs:
-            self._select_job(min(row, len(self.jobs) - 1))
+            self._select_job(min(first_removed, len(self.jobs) - 1))
         else:
             self._select_job(-1, inspect_files=False)
+        self.statusBar().showMessage(f"Removed {len(rows)} pair(s) from queue.")
+
+    # Backward-compatible alias
+    _remove_selected_job = _remove_selected_jobs
 
     def _clear_all_jobs(self) -> None:
+        self.source_slots.clear()
+        self.target_slots.clear()
+        self._pinned_pairs.clear()
         self.jobs.clear()
         self._current_job_index = -1
-        self._refresh_queue_table()
+        self._refresh_all_file_views()
         self._select_job(-1, inspect_files=False)
 
     def _update_run_actions(self) -> None:
@@ -890,57 +2266,74 @@ class MainWindow(QMainWindow):
         self.act_cancel.setEnabled(busy)
 
         for btn in (
-            self.btn_add_pair,
-            self.btn_add_folders,
-            self.btn_load_manifest,
-            self.btn_save_manifest,
-            self.btn_set_output_dir,
-            self.btn_apply_mapping_all,
-            self.btn_remove_job,
+            self.btn_add_src_files,
+            self.btn_add_src_folder,
+            self.btn_add_tgt_files,
+            self.btn_add_tgt_folder,
+            self.btn_batch_menu,
+            self.btn_check_all,
+            self.btn_uncheck_all,
             self.btn_clear_jobs,
         ):
             btn.setEnabled(not busy)
-        self.btn_retry_failed.setEnabled(not busy and failed_count > 0)
+        self.act_retry_failed.setEnabled(not busy and failed_count > 0)
+        self._update_pairing_buttons()
 
     # ------------------------------------------------------------------
-    # Drag & Drop and File Loading
+    # Window-Level Fallback Drag & Drop and File Loading
     # ------------------------------------------------------------------
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # type: ignore[override]
-        if event.mimeData().hasUrls():
+        if has_external_paths_in_mime(event.mimeData()):
             event.acceptProposedAction()
 
     def dropEvent(self, event: QDropEvent) -> None:  # type: ignore[override]
-        urls = event.mimeData().urls()
-        if not urls:
-            return
-        paths = [Path(u.toLocalFile()) for u in urls]
-        dirs = [p for p in paths if p.is_dir()]
-        if len(dirs) >= 2:
-            self._add_folders_dialog(source_dir=str(dirs[0]), target_dir=str(dirs[1]))
-            return
-        if len(dirs) == 1 and not any(p.is_file() for p in paths):
-            self._add_folders_dialog(source_dir=str(dirs[0]))
+        """Fallback handler when files/folders are dropped outside Source/Target boxes."""
+        paths = extract_paths_from_mime(event.mimeData())
+        if not paths:
             return
 
-        for p in paths:
-            if not p.is_file():
-                continue
-            lower = p.name.lower()
-            if lower.endswith((".pdfclone.zip", ".pdfclone.json", ".xfdf")):
-                cur = self._current_job()
-                if cur is not None and cur.source_path is not None and cur.target_path is not None:
-                    self._add_blank_pair()
-                self.load_source(p)
-            elif lower.endswith(".pdf"):
-                cur = self._current_job()
-                if cur is None or cur.source_path is None:
-                    self.load_source(p)
-                elif cur.target_path is None:
-                    self.load_target(p)
-                else:
-                    self._add_blank_pair()
-                    self.load_source(p)
+        dirs = [p for p in paths if p.is_dir()]
+        files = [p for p in paths if p.is_file()]
+
+        # 2 folders dropped on window chrome -> offer FolderPairDialog prefilled
+        if len(dirs) >= 2 and not files:
+            self._add_folders_dialog(source_dir=str(dirs[0]), target_dir=str(dirs[1]))
+            event.acceptProposedAction()
+            return
+
+        # Separate bundles (always source) from PDFs/folders
+        bundle_files = [
+            p for p in files if is_supported_source_file(p) and not is_supported_target_file(p)
+        ]
+        other_paths = [p for p in paths if p not in bundle_files]
+        if bundle_files:
+            self.add_source_files(bundle_files)
+
+        if not other_paths:
+            event.acceptProposedAction()
+            return
+
+        # Route remaining PDFs/folders cleanly — NEVER alternate source/target!
+        if not self.source_files:
+            self.add_source_files(other_paths)
+        elif not self.target_files:
+            self.add_target_files(other_paths)
+        else:
+            box = QMessageBox(self)
+            box.setWindowTitle("Add Dropped Files")
+            box.setText(
+                f"Add {len(other_paths)} dropped item(s) to Source Files or Target Files?"
+            )
+            btn_src = box.addButton("Source Files", QMessageBox.ButtonRole.AcceptRole)
+            btn_tgt = box.addButton("Target Files", QMessageBox.ButtonRole.AcceptRole)
+            box.addButton(QMessageBox.StandardButton.Cancel)
+            box.exec()
+            if box.clickedButton() is btn_src:
+                self.add_source_files(other_paths)
+            elif box.clickedButton() is btn_tgt:
+                self.add_target_files(other_paths)
+        event.acceptProposedAction()
 
     def _browse_source(self) -> None:
         start_dir = self.settings.last_source_dir or ""
@@ -998,6 +2391,20 @@ class MainWindow(QMainWindow):
             return None
         return Path(cleaned).expanduser()
 
+    def _sync_current_job_to_slots(self, job: BatchJob) -> None:
+        """Ensure manual edits via load_source / load_target / clear stay synced in slots."""
+        self._normalize_slots()
+        idx = self._current_job_index
+        if idx < 0:
+            return
+        while len(self.source_slots) <= idx:
+            self.source_slots.append(None)
+        while len(self.target_slots) <= idx:
+            self.target_slots.append(None)
+        self.source_slots[idx] = job.source_path
+        self.target_slots[idx] = job.target_path
+        self._normalize_slots()
+
     def _clear_source(self, *, clear_text: bool = False) -> None:
         self._source_load_seq += 1
         self.source_path = None
@@ -1014,7 +2421,8 @@ class MainWindow(QMainWindow):
             cur.status = BatchJobStatus.PENDING
             cur.report = None
             cur.error = ""
-            self._refresh_queue_row(self._current_job_index)
+            self._sync_current_job_to_slots(cur)
+            self._refresh_all_file_views()
         if clear_text:
             self.src_edit.clear()
         for cat, chk in self.cat_checks.items():
@@ -1036,7 +2444,8 @@ class MainWindow(QMainWindow):
             cur.status = BatchJobStatus.PENDING
             cur.report = None
             cur.error = ""
-            self._refresh_queue_row(self._current_job_index)
+            self._sync_current_job_to_slots(cur)
+            self._refresh_all_file_views()
         if clear_text:
             self.tgt_edit.clear()
         self.preview_widget.set_target(None, "", [])
@@ -1137,6 +2546,11 @@ class MainWindow(QMainWindow):
         job.status = BatchJobStatus.PENDING
         job.report = None
         job.error = ""
+        if job.target_path is not None:
+            job.pair_match_kind = PairMatchKind.MANUAL
+            job.pair_pinned = True
+            self._pinned_pairs.add((norm_path_key(path), norm_path_key(job.target_path)))
+        self._sync_current_job_to_slots(job)
 
         self.source_path = path
         self.source_password = password
@@ -1148,7 +2562,7 @@ class MainWindow(QMainWindow):
         self.src_edit.blockSignals(False)
         self.settings.last_source_dir = str(path.parent)
         self.settings.record_recent("source", str(path))
-        self._refresh_queue_row(self._current_job_index)
+        self._refresh_all_file_views()
         self._start_inspect_source(path, password)
 
     def _start_inspect_source(self, path: Path, password: str) -> None:
@@ -1168,6 +2582,11 @@ class MainWindow(QMainWindow):
         job.status = BatchJobStatus.PENDING
         job.report = None
         job.error = ""
+        if job.source_path is not None:
+            job.pair_match_kind = PairMatchKind.MANUAL
+            job.pair_pinned = True
+            self._pinned_pairs.add((norm_path_key(job.source_path), norm_path_key(path)))
+        self._sync_current_job_to_slots(job)
 
         self.target_path = path
         self.target_password = password
@@ -1179,7 +2598,7 @@ class MainWindow(QMainWindow):
             self.out_edit.setText(str(default_output_path(path)))
         self.settings.last_target_dir = str(path.parent)
         self.settings.record_recent("target", str(path))
-        self._refresh_queue_row(self._current_job_index)
+        self._refresh_all_file_views()
         self._start_inspect_target(path, password)
 
     def _start_inspect_target(self, path: Path, password: str) -> None:
@@ -1537,6 +2956,7 @@ class MainWindow(QMainWindow):
         return AlignmentMode(str(self.align_combo.currentData()))
 
     def _on_alignment_changed(self) -> None:
+        self._update_settings_summary()
         self._refresh_previews()
 
     def _run_align_page(self, src_idx: int, tgt_idx: int) -> None:
@@ -1690,7 +3110,11 @@ class MainWindow(QMainWindow):
                 return
             if not self.chk_in_place.isChecked():
                 cur.output_path = self._parse_path_input(self.out_edit.text())
-            if self.mapping is not None and cur.mapping is None and cur.mapping_mode == BatchMappingMode.IDENTITY:
+            if (
+                self.mapping is not None
+                and cur.mapping is None
+                and cur.mapping_mode == BatchMappingMode.IDENTITY
+            ):
                 cur.mapping = self.mapping
 
         indexed_jobs: list[tuple[int, BatchJob]] = []
@@ -1776,7 +3200,11 @@ class MainWindow(QMainWindow):
         # Re-open preview docs for the currently selected job if still present
         cur = self._current_job()
         if cur is not None:
-            if cur.source_path is not None and cur.source_path.is_file() and self.source_info is not None:
+            if (
+                cur.source_path is not None
+                and cur.source_path.is_file()
+                and self.source_info is not None
+            ):
                 self.preview_widget.set_source(
                     cur.source_path,
                     cur.source_password,
@@ -1785,7 +3213,11 @@ class MainWindow(QMainWindow):
                     self.source_info.annotations,
                     self.source_info.outline,
                 )
-            if cur.target_path is not None and cur.target_path.is_file() and self.target_info is not None:
+            if (
+                cur.target_path is not None
+                and cur.target_path.is_file()
+                and self.target_info is not None
+            ):
                 self.preview_widget.set_target(
                     cur.target_path,
                     cur.target_password,
@@ -1798,7 +3230,9 @@ class MainWindow(QMainWindow):
             if res.ok and res.report is not None:
                 self._render_report(res.report, switch_tab=True)
                 self.statusBar().showMessage(
-                    "Dry run complete." if res.report.dry_run else f"Saved: {res.report.output_path}"
+                    "Dry run complete."
+                    if res.report.dry_run
+                    else f"Saved: {res.report.output_path}"
                 )
             else:
                 err_msg = str(res.error or "Cancelled")

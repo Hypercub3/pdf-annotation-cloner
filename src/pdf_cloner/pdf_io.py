@@ -96,7 +96,7 @@ def safe_save_pdf(
 
         dest.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(
-            prefix=f".{dest.stem}_",
+            prefix=f".{dest.stem[:40]}_",
             suffix=dest.suffix,
             dir=str(dest.parent),
         )

@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import difflib
 import io
 import json
+import os
+import re
 import threading
 from collections import Counter
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 import pikepdf
 
@@ -62,6 +66,7 @@ from pdf_cloner.models import (
     PageGeometry,
     PageLabelRule,
     PageMapping,
+    PairMatchKind,
     TransferCategory,
     TransferOptions,
     TransferReport,
@@ -599,6 +604,442 @@ def _source_key_for_path(rel_path: Path) -> str | None:
     return None
 
 
+def norm_path_key(path: Path) -> str:
+    """Return a canonical, case-normalized key for comparing paths reliably on Windows."""
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    return os.path.normcase(str(resolved))
+
+
+def is_supported_source_file(path: Path) -> bool:
+    """Return True if ``path`` has a supported source PDF or portable bundle extension."""
+    lower = path.name.lower()
+    return lower.endswith((".pdf", ".pdfclone.zip", ".pdfclone.json", ".xfdf"))
+
+
+def is_supported_target_file(path: Path) -> bool:
+    """Return True if ``path`` is a supported target PDF file."""
+    return path.name.lower().endswith(".pdf")
+
+
+def collect_dropped_files(
+    paths: Sequence[Path],
+    *,
+    role: Literal["source", "target"],
+    recursive: bool = True,
+    existing: Iterable[Path] = (),
+) -> tuple[list[Path], int, int]:
+    """Expand files and folders into supported, deduplicated file paths.
+
+    Returns ``(added_files, skipped_duplicates, skipped_unsupported)``.
+    """
+    is_valid = is_supported_source_file if role == "source" else is_supported_target_file
+    seen: set[str] = {norm_path_key(p) for p in existing}
+    added: list[Path] = []
+    skipped_dups = 0
+    skipped_unsupported = 0
+
+    def _consider(p: Path) -> None:
+        nonlocal skipped_dups, skipped_unsupported
+        if not p.is_file():
+            return
+        if not is_valid(p):
+            skipped_unsupported += 1
+            return
+        key = norm_path_key(p)
+        if key in seen:
+            skipped_dups += 1
+            return
+        seen.add(key)
+        added.append(p)
+
+    for raw in paths:
+        if raw.is_dir():
+            iterator = raw.rglob("*") if recursive else raw.iterdir()
+            files_in_dir = sorted(
+                (p for p in iterator if p.is_file()),
+                key=lambda p: p.as_posix().lower(),
+            )
+            for child in files_in_dir:
+                _consider(child)
+        elif raw.is_file():
+            _consider(raw)
+        else:
+            skipped_unsupported += 1
+
+    return added, skipped_dups, skipped_unsupported
+
+
+def extract_file_stem(path: Path) -> str:
+    """Strip PDF or multi-part portable bundle extensions while preserving original casing."""
+    name = path.name
+    lower = name.lower()
+    for suffix in (".pdfclone.zip", ".pdfclone.json", ".pdf", ".xfdf"):
+        if lower.endswith(suffix):
+            return name[: -len(suffix)]
+    return path.stem
+
+
+_STATUS_TAG_WORDS = (
+    r"finished|final|ocr(?:ed|'d)?|clean(?:ed)?|fix(?:ed)?|annotated|bookmarked|"
+    r"bookmarks|linked|repaired|deskewed|compressed|optimized|optimised|hq|lq|"
+    r"scan(?:ned)?|searchable|original|raw|draft|wip|done|edited|updated|cloned|"
+    r"copy|new|old|v\d+(?:\.\d+)?|rev\s*\d+"
+)
+_TRAILING_BRACKET_STATUS_RE = re.compile(
+    rf"(?:\s*[\(\[\{{]\s*(?:{_STATUS_TAG_WORDS})(?:[\s,/_+\-]*(?:{_STATUS_TAG_WORDS}))*\s*[\)\]\}}])+\s*$",
+    re.IGNORECASE,
+)
+_TRAILING_SEP_STATUS_RE = re.compile(
+    rf"(?:[\s_\-\u2013\u2014]+(?:{_STATUS_TAG_WORDS}))+\s*$",
+    re.IGNORECASE,
+)
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_STOP_WORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "at",
+        "by",
+        "for",
+        "from",
+        "in",
+        "of",
+        "on",
+        "or",
+        "the",
+        "to",
+        "with",
+    }
+)
+
+
+def normalize_book_stem(stem: str) -> str:
+    """Normalize a book filename stem by stripping workflow tags and punctuation."""
+    s = stem.strip()
+    # Iteratively peel off trailing status tags like "(Finished)", "[OCR]", "_cloned"
+    prev = None
+    while s != prev:
+        prev = s
+        stripped = _TRAILING_BRACKET_STATUS_RE.sub("", s).strip()
+        if stripped:
+            s = stripped
+        stripped2 = _TRAILING_SEP_STATUS_RE.sub("", s).strip()
+        if stripped2:
+            s = stripped2
+    # Remove apostrophes before word splitting so "Scarne's" -> "scarnes" rather than "scarne s"
+    s = s.lower().replace("'", "").replace("\u2019", "")
+    s = _NON_ALNUM_RE.sub(" ", s).strip()
+    return s
+
+
+def compute_stem_similarity(stem_a: str, stem_b: str) -> float:
+    """Compute a [0.0, 1.0] similarity score between two filename stems.
+
+    Combines character sequence similarity with stop-word-aware token Jaccard so
+    distinct books sharing a generic phrase (e.g., 'Encyclopedia of Card Games')
+    do not falsely pair, while subtitle/edition variations still match reliably.
+    """
+    na = normalize_book_stem(stem_a)
+    nb = normalize_book_stem(stem_b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+
+    seq_ratio = difflib.SequenceMatcher(None, na, nb).ratio()
+
+    tokens_a = set(na.split())
+    tokens_b = set(nb.split())
+    sig_a = {t for t in tokens_a if t not in _STOP_WORDS} or tokens_a
+    sig_b = {t for t in tokens_b if t not in _STOP_WORDS} or tokens_b
+
+    # Soft token Jaccard: exact matches count 1.0, minor typos/plurals (ratio >= 0.78) count proportionally
+    exact_shared = sig_a & sig_b
+    rem_a = sig_a - exact_shared
+    rem_b = sig_b - exact_shared
+    soft_matches = float(len(exact_shared))
+    if rem_a and rem_b:
+        pair_scores: list[tuple[float, str, str]] = []
+        for ta in rem_a:
+            for tb in rem_b:
+                r = difflib.SequenceMatcher(None, ta, tb).ratio()
+                if r >= 0.78:
+                    pair_scores.append((r, ta, tb))
+        pair_scores.sort(reverse=True)
+        used_a: set[str] = set()
+        used_b: set[str] = set()
+        for r, ta, tb in pair_scores:
+            if ta not in used_a and tb not in used_b:
+                used_a.add(ta)
+                used_b.add(tb)
+                soft_matches += r
+
+    denom = len(sig_a) + len(sig_b) - soft_matches
+    token_jaccard = (soft_matches / denom) if denom > 0 else 0.0
+
+    score = 0.45 * seq_ratio + 0.55 * token_jaccard
+
+    # Prefix / subtitle boost: e.g. "The Card Games Bible" vs
+    # "The Card Games Bible Over 150 Games and Tricks"
+    shorter, longer = (na, nb) if len(na) <= len(nb) else (nb, na)
+    shorter_sig = sig_a if len(na) <= len(nb) else sig_b
+    if len(shorter_sig) >= 2 and longer.startswith(shorter + " "):
+        # Strong prefix match on at least 2 distinctive words
+        prefix_score = min(0.95, 0.78 + 0.17 * (len(shorter) / max(len(longer), 1)))
+        score = max(score, prefix_score)
+
+    return min(0.99, max(0.0, score))
+
+
+def auto_pair_files(
+    sources: Sequence[Path],
+    targets: Sequence[Path],
+    *,
+    existing_jobs: Sequence[BatchJob] = (),
+    fuzzy_threshold: float = 0.72,
+    default_mapping_mode: BatchMappingMode = BatchMappingMode.IDENTITY,
+    default_offset: int = 0,
+    default_ranges: str = "",
+) -> list[BatchJob]:
+    """Auto-pair source files and target PDFs using multi-tier matching.
+
+    Tiers:
+      0. Preserve pinned manual pairs whose source & target remain in the pools.
+      1. Exact case-insensitive stem match (PDF sources preferred over bundles).
+      2. Normalized stem match (ignoring tags like ``(Finished)``, ``[OCR]``, ``_cloned``).
+      3. Greedy 1-to-1 fuzzy similarity match above ``fuzzy_threshold``.
+
+    Existing job settings (mapping, output path, enabled flag, status, report) are
+    preserved whenever the same ``(source, target)`` pair remains linked.
+    """
+    src_by_key: dict[str, Path] = {}
+    src_order: dict[str, int] = {}
+    for idx, p in enumerate(sources):
+        k = norm_path_key(p)
+        if k not in src_by_key:
+            src_by_key[k] = p
+            src_order[k] = idx
+
+    tgt_by_key: dict[str, Path] = {}
+    for p in targets:
+        k = norm_path_key(p)
+        if k not in tgt_by_key:
+            tgt_by_key[k] = p
+
+    existing_by_pair: dict[tuple[str, str], BatchJob] = {}
+    for job in existing_jobs:
+        if job.source_path is not None and job.target_path is not None:
+            pair_k = (norm_path_key(job.source_path), norm_path_key(job.target_path))
+            existing_by_pair.setdefault(pair_k, job)
+
+    used_src: set[str] = set()
+    used_tgt: set[str] = set()
+    pinned_results: list[BatchJob] = []
+
+    # Tier 0: Preserve pinned manual pairs whose files are still in both pools
+    for job in existing_jobs:
+        if not job.pair_pinned or job.source_path is None or job.target_path is None:
+            continue
+        sk = norm_path_key(job.source_path)
+        tk = norm_path_key(job.target_path)
+        if sk in src_by_key and tk in tgt_by_key and sk not in used_src and tk not in used_tgt:
+            job.source_path = src_by_key[sk]
+            job.target_path = tgt_by_key[tk]
+            used_src.add(sk)
+            used_tgt.add(tk)
+            pinned_results.append(job)
+
+    auto_results: list[tuple[int, BatchJob]] = []
+
+    def _make_or_reuse_job(
+        sk: str,
+        tk: str,
+        match_kind: PairMatchKind,
+        confidence: float,
+    ) -> BatchJob:
+        prev = existing_by_pair.get((sk, tk))
+        if prev is not None:
+            prev.source_path = src_by_key[sk]
+            prev.target_path = tgt_by_key[tk]
+            prev.pair_match_kind = match_kind
+            prev.pair_confidence = confidence
+            return prev
+        return BatchJob(
+            source_path=src_by_key[sk],
+            target_path=tgt_by_key[tk],
+            mapping_mode=default_mapping_mode,
+            offset=default_offset,
+            ranges=default_ranges,
+            pair_match_kind=match_kind,
+            pair_confidence=confidence,
+            pair_pinned=False,
+        )
+
+    # Order source keys so PDFs beat bundles on exact/normalized stem ties
+    remaining_src_keys = [
+        k for k in src_by_key if k not in used_src
+    ]
+    remaining_src_keys.sort(
+        key=lambda k: (0 if src_by_key[k].suffix.lower() == ".pdf" else 1, src_order[k])
+    )
+    remaining_tgt_keys = [k for k in tgt_by_key if k not in used_tgt]
+
+    # Tier 1: Exact case-insensitive stem match
+    tgt_by_exact: dict[str, list[str]] = {}
+    for tk in remaining_tgt_keys:
+        stem_low = extract_file_stem(tgt_by_key[tk]).lower()
+        tgt_by_exact.setdefault(stem_low, []).append(tk)
+
+    for sk in list(remaining_src_keys):
+        stem_low = extract_file_stem(src_by_key[sk]).lower()
+        candidates = tgt_by_exact.get(stem_low)
+        while candidates and candidates[0] in used_tgt:
+            candidates.pop(0)
+        if candidates:
+            tk = candidates.pop(0)
+            used_src.add(sk)
+            used_tgt.add(tk)
+            auto_results.append((src_order[sk], _make_or_reuse_job(sk, tk, PairMatchKind.EXACT, 1.0)))
+
+    # Tier 2: Normalized stem match
+    remaining_src_keys = [k for k in remaining_src_keys if k not in used_src]
+    remaining_tgt_keys = [k for k in remaining_tgt_keys if k not in used_tgt]
+
+    tgt_by_norm: dict[str, list[str]] = {}
+    for tk in remaining_tgt_keys:
+        norm = normalize_book_stem(extract_file_stem(tgt_by_key[tk]))
+        if norm:
+            tgt_by_norm.setdefault(norm, []).append(tk)
+
+    for sk in list(remaining_src_keys):
+        norm = normalize_book_stem(extract_file_stem(src_by_key[sk]))
+        if not norm:
+            continue
+        candidates = tgt_by_norm.get(norm)
+        while candidates and candidates[0] in used_tgt:
+            candidates.pop(0)
+        if candidates:
+            tk = candidates.pop(0)
+            used_src.add(sk)
+            used_tgt.add(tk)
+            auto_results.append(
+                (src_order[sk], _make_or_reuse_job(sk, tk, PairMatchKind.NORMALIZED, 1.0))
+            )
+
+    # Tier 3: Greedy best-first fuzzy similarity match
+    remaining_src_keys = [k for k in remaining_src_keys if k not in used_src]
+    remaining_tgt_keys = [k for k in remaining_tgt_keys if k not in used_tgt]
+
+    scored: list[tuple[float, int, str, str]] = []
+    for sk in remaining_src_keys:
+        s_stem = extract_file_stem(src_by_key[sk])
+        for tk in remaining_tgt_keys:
+            t_stem = extract_file_stem(tgt_by_key[tk])
+            sim = compute_stem_similarity(s_stem, t_stem)
+            if sim >= fuzzy_threshold:
+                scored.append((sim, -src_order[sk], sk, tk))
+
+    scored.sort(reverse=True)
+    for sim, _neg_ord, sk, tk in scored:
+        if sk in used_src or tk in used_tgt:
+            continue
+        used_src.add(sk)
+        used_tgt.add(tk)
+        auto_results.append(
+            (src_order[sk], _make_or_reuse_job(sk, tk, PairMatchKind.FUZZY, sim))
+        )
+
+    auto_results.sort(key=lambda pair: pair[0])
+    return pinned_results + [job for _, job in auto_results]
+
+
+def classify_file_pair(
+    source_path: Path,
+    target_path: Path,
+    *,
+    fuzzy_threshold: float = 0.72,
+) -> tuple[PairMatchKind, float]:
+    """Classify how well ``source_path`` and ``target_path`` match by filename."""
+    s_stem = extract_file_stem(source_path)
+    t_stem = extract_file_stem(target_path)
+    if s_stem.lower() == t_stem.lower():
+        return PairMatchKind.EXACT, 1.0
+    ns = normalize_book_stem(s_stem)
+    nt = normalize_book_stem(t_stem)
+    if ns and ns == nt:
+        return PairMatchKind.NORMALIZED, 1.0
+    sim = compute_stem_similarity(s_stem, t_stem)
+    if sim >= fuzzy_threshold:
+        return PairMatchKind.FUZZY, sim
+    return PairMatchKind.MANUAL, sim
+
+
+def build_auto_paired_slots(
+    source_slots: Sequence[Path | None],
+    target_slots: Sequence[Path | None],
+    *,
+    existing_jobs: Sequence[BatchJob] = (),
+    fuzzy_threshold: float = 0.72,
+    default_mapping_mode: BatchMappingMode = BatchMappingMode.IDENTITY,
+    default_offset: int = 0,
+    default_ranges: str = "",
+) -> tuple[list[Path | None], list[Path | None], list[BatchJob]]:
+    """Arrange Source and Target slots 1-to-1 with matched pairs first and blank spacers for leftovers.
+
+    Returns ``(aligned_source_slots, aligned_target_slots, paired_jobs)`` where:
+      - Rows ``0..K-1`` hold matched pairs (pinned, exact, normalized, fuzzy).
+      - Remaining unmatched sources are placed on rows ``(src, None)``.
+      - Remaining unmatched targets are placed on rows ``(None, tgt)``.
+    """
+    sources = [p for p in source_slots if p is not None]
+    targets = [p for p in target_slots if p is not None]
+
+    paired_jobs = auto_pair_files(
+        sources,
+        targets,
+        existing_jobs=existing_jobs,
+        fuzzy_threshold=fuzzy_threshold,
+        default_mapping_mode=default_mapping_mode,
+        default_offset=default_offset,
+        default_ranges=default_ranges,
+    )
+
+    paired_src_keys = {
+        norm_path_key(j.source_path) for j in paired_jobs if j.source_path is not None
+    }
+    paired_tgt_keys = {
+        norm_path_key(j.target_path) for j in paired_jobs if j.target_path is not None
+    }
+
+    aligned_src: list[Path | None] = []
+    aligned_tgt: list[Path | None] = []
+    for job in paired_jobs:
+        aligned_src.append(job.source_path)
+        aligned_tgt.append(job.target_path)
+
+    seen_unpaired_src: set[str] = set()
+    for p in sources:
+        k = norm_path_key(p)
+        if k not in paired_src_keys and k not in seen_unpaired_src:
+            seen_unpaired_src.add(k)
+            aligned_src.append(p)
+            aligned_tgt.append(None)
+
+    seen_unpaired_tgt: set[str] = set()
+    for p in targets:
+        k = norm_path_key(p)
+        if k not in paired_tgt_keys and k not in seen_unpaired_tgt:
+            seen_unpaired_tgt.add(k)
+            aligned_src.append(None)
+            aligned_tgt.append(p)
+
+    return aligned_src, aligned_tgt, paired_jobs
+
+
 def discover_folder_pairs(
     source_dir: Path | str,
     target_dir: Path | str,
@@ -662,6 +1103,8 @@ def discover_folder_pairs(
                 mapping_mode=mapping_mode,
                 offset=offset,
                 ranges=ranges,
+                pair_match_kind=PairMatchKind.EXACT,
+                pair_confidence=1.0,
             )
         )
     return jobs

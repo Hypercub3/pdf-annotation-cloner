@@ -14,15 +14,17 @@ from PySide6.QtWidgets import (
     QGraphicsRectItem,
     QGraphicsScene,
     QGraphicsView,
-    QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
 
 from pdf_cloner.geometry import PageCoordTransformer, pdf_to_visual
+from pdf_cloner.gui.widgets import FlowBar
 from pdf_cloner.models import (
     AlignmentMode,
     AnnotationRecord,
@@ -149,8 +151,8 @@ class SideBySidePreviewWidget(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
 
-        # Top controls
-        bar = QHBoxLayout()
+        # Top controls (responsive wrapping bar so preview tab never locks window width)
+        bar = FlowBar(margin=0, h_spacing=6, v_spacing=4)
         bar.addWidget(QLabel("Source Page:"))
         self.src_page_spin = QSpinBox()
         self.src_page_spin.setMinimum(1)
@@ -164,7 +166,6 @@ class SideBySidePreviewWidget(QWidget):
         self.btn_auto_align_page = QPushButton("Auto-Align This Page")
         self.btn_auto_align_page.clicked.connect(self._request_align_page)
         bar.addWidget(self.btn_auto_align_page)
-        bar.addStretch()
 
         # Manual nudge controls
         bar.addWidget(QLabel("ΔX%:"))
@@ -207,20 +208,24 @@ class SideBySidePreviewWidget(QWidget):
         self.btn_reset_nudge.clicked.connect(self._reset_nudge)
         bar.addWidget(self.btn_reset_nudge)
 
-        root.addLayout(bar)
+        root.addWidget(bar)
 
-        # Canvases
-        canvases = QHBoxLayout()
+        # Canvases in a horizontal splitter so user can resize Source vs Target preview too
+        canvas_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.src_canvas = PageCanvasWidget("Source")
         self.tgt_canvas = PageCanvasWidget("Target")
-        canvases.addWidget(self.src_canvas, 1)
-        canvases.addWidget(self.tgt_canvas, 1)
-        root.addLayout(canvases, 1)
+        self.src_canvas.setMinimumSize(100, 120)
+        self.tgt_canvas.setMinimumSize(100, 120)
+        canvas_splitter.addWidget(self.src_canvas)
+        canvas_splitter.addWidget(self.tgt_canvas)
+        root.addWidget(canvas_splitter, 1)
 
         legend = QLabel(
             "Overlays:  Blue = Link   |   Orange = Comment/Annotation   |   Green = Outline XYZ target"
         )
         legend.setStyleSheet("color: #666; font-size: 11px;")
+        legend.setMinimumWidth(0)
+        legend.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         root.addWidget(legend)
 
     def close_docs(self) -> None:

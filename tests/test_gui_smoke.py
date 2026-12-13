@@ -6,13 +6,16 @@ import os
 import time
 from pathlib import Path
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QByteArray, QItemSelectionModel, QMimeData, QPoint, QPointF, Qt, QUrl
+from PySide6.QtGui import QDragEnterEvent, QDropEvent, QKeyEvent
+from PySide6.QtWidgets import QApplication, QHeaderView
 
 from pdf_cloner.engine import load_manifest, save_manifest
 from pdf_cloner.gui.main_window import MainWindow
 from pdf_cloner.gui.resources import load_app_icon
+from pdf_cloner.gui.widgets import FILENAME_W_MIME, SHELL_IDLIST_MIME, extract_paths_from_mime
 from pdf_cloner.matcher import build_offset_mapping
-from pdf_cloner.models import BatchJob, BatchJobStatus, BatchMappingMode
+from pdf_cloner.models import BatchJob, BatchJobStatus, BatchMappingMode, PairMatchKind
 
 
 def test_gui_smoke_offscreen(
@@ -180,4 +183,355 @@ def test_gui_batch_queue_workflow(
     assert reloaded[0].mapping_mode == BatchMappingMode.OFFSET
     assert reloaded[0].offset == 1
 
+    win.close()
+
+
+def _make_drop_event(paths: list[Path]) -> tuple[QDropEvent, QMimeData]:
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(p)) for p in paths])
+    ev = QDropEvent(
+        QPointF(10.0, 10.0),
+        Qt.DropAction.CopyAction,
+        mime,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    return ev, mime
+
+
+def test_gui_drag_drop_pools_auto_pair_manual_link_and_multiselect_remove(
+    monkeypatch, sample_book_pair: tuple[Path, Path], tmp_path: Path
+) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("PDF_CLONER_HOME", str(tmp_path / "home"))
+
+    app = QApplication.instance() or QApplication([])
+    src_sample, tgt_sample = sample_book_pair
+
+    src_dir = tmp_path / "sources"
+    src_sub = src_dir / "nested"
+    tgt_dir = tmp_path / "targets"
+    src_sub.mkdir(parents=True)
+    tgt_dir.mkdir(parents=True)
+
+    s1 = src_dir / "Alpha Guide (Finished).pdf"
+    s2 = src_dir / "Beta Handbook - Extended Edition (Finished).pdf"
+    s3 = src_sub / "Gamma Manual.pdf"
+    s4 = src_dir / "Delta Standalone.pdf"
+    ignored = src_dir / "readme.txt"
+
+    t1 = tgt_dir / "Alpha Guide.pdf"
+    t2 = tgt_dir / "Beta Handbook.pdf"
+    t3 = tgt_dir / "Gamma Manual.pdf"
+    t4 = tgt_dir / "Omega Target.pdf"
+
+    for p in (s1, s2, s3, s4):
+        p.write_bytes(src_sample.read_bytes())
+    ignored.write_text("not a pdf", encoding="utf-8")
+    for p in (t1, t2, t3, t4):
+        p.write_bytes(tgt_sample.read_bytes())
+
+    win = MainWindow()
+
+    # Side-by-side 2-column boxes with full folder path in tooltips
+    assert win.source_pool_table.columnCount() == 2
+    assert win.target_pool_table.columnCount() == 2
+
+    # Drop a folder (with nested PDF + unsupported txt) into Source pool
+    ev_src, _mime_src = _make_drop_event([src_dir])
+    win.source_pool_table.dropEvent(ev_src)
+    assert len(win.source_files) == 4
+    assert win.source_pool_table.rowCount() == 4
+    assert win.target_pool_table.rowCount() == 4
+    assert win.source_pool_table.item(0, 0).toolTip() == str(win.source_slots[0])
+    # Must NOT have alternated source files into targets
+    assert len(win.target_files) == 0
+    assert len(win.jobs) == 0
+
+    # Drop all 4 target PDFs in scrambled order into Target pool:
+    # must NOT auto-reorder on drop (1:1 positional order preserved until Auto-Pair is clicked)
+    ev_tgt, _mime_tgt = _make_drop_event([t4, t3, t2, t1])
+    win.target_pool_table.dropEvent(ev_tgt)
+    assert len(win.target_files) == 4
+    assert win.target_slots == [t4, t3, t2, t1]
+    assert len(win.jobs) == 4
+    assert win.jobs[0].target_path == t4
+
+    # Clicking Auto-Pair aligns matched pairs on rows 0..2 and separates unmatched leftovers via blank slots
+    win.btn_auto_pair.click()
+    assert len(win.jobs) == 3
+    assert len(win.source_slots) == 5
+    assert len(win.target_slots) == 5
+    by_src = {j.source_path: j for j in win.jobs}
+    assert by_src[s1].target_path == t1
+    assert by_src[s1].pair_match_kind == PairMatchKind.NORMALIZED
+    assert by_src[s2].target_path == t2
+    assert by_src[s2].pair_match_kind == PairMatchKind.FUZZY
+    assert by_src[s3].target_path == t3
+    assert by_src[s3].pair_match_kind == PairMatchKind.EXACT
+    # Row 3 = (s4, None), Row 4 = (None, t4)
+    assert win.source_slots[3] == s4 and win.target_slots[3] is None
+    assert win.source_slots[4] is None and win.target_slots[4] == t4
+
+    # Rearranging rows changes 1-to-1 pairing: move Target row 4 (t4) up onto row 3 (aligned with s4)
+    win._reorder_slots("target", [4], 3)
+    assert win.source_slots[3] == s4 and win.target_slots[3] == t4
+    assert len(win.jobs) == 4
+
+    # Test Move Up / Move Down nudging on Target side changes pairing between rows 0 and 1
+    orig_row0_tgt = win.target_slots[0]
+    orig_row1_tgt = win.target_slots[1]
+    win._select_pool_slots("target", [1])
+    win.btn_tgt_up.click()
+    assert win.target_slots[0] == orig_row1_tgt
+    assert win.target_slots[1] == orig_row0_tgt
+    # Move back down to restore
+    win.btn_tgt_down.click()
+    assert win.target_slots[0] == orig_row0_tgt
+    assert win.target_slots[1] == orig_row1_tgt
+
+    # Unlink row 3 (s4 <-> t4): separates back into unpaired slots keeping both files
+    win.queue_table.clearSelection()
+    win.queue_table.selectRow(3)
+    win.btn_unlink_selected.click()
+    assert len(win.jobs) == 3
+    assert s4 in win.source_files and t4 in win.target_files
+
+    # Unpaired Only filter shows only unpaired rows (rows 3 and 4)
+    win.chk_unpaired_only.setChecked(True)
+    assert win.source_pool_table.rowCount() == 2
+    assert win.target_pool_table.rowCount() == 2
+    win.chk_unpaired_only.setChecked(False)
+    assert win.source_pool_table.rowCount() == 5
+
+    # Manual link aligns & pins s4 with t4 and survives re-running Auto-Pair
+    win.link_files(s4, t4)
+    assert len(win.jobs) == 4
+    win.btn_auto_pair.click()
+    by_src = {j.source_path: j for j in win.jobs}
+    assert by_src[s4].target_path == t4
+    assert by_src[s4].pair_pinned is True
+    assert by_src[s4].pair_match_kind == PairMatchKind.MANUAL
+
+    # Batch Run toggle helpers: Uncheck All, then Check Selected on 2 rows
+    win.btn_uncheck_all.click()
+    assert all(not j.enabled for j in win.jobs)
+    win.queue_table.clearSelection()
+    for r in (0, 2):
+        win.queue_table.selectionModel().select(
+            win.queue_table.model().index(r, 0),
+            QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+        )
+    win.btn_check_selected.click()
+    assert win.jobs[0].enabled is True
+    assert win.jobs[1].enabled is False
+    assert win.jobs[2].enabled is True
+    assert win.jobs[3].enabled is False
+
+    # Multi-select Delete key in Source box replaces selected slots with BLANK slots (preserving row 3!)
+    row3_src_before = win.source_slots[3]
+    row3_tgt_before = win.target_slots[3]
+    win._select_pool_slots("source", [0, 1])
+    del_ev = QKeyEvent(
+        QKeyEvent.Type.KeyPress, Qt.Key.Key_Delete, Qt.KeyboardModifier.NoModifier
+    )
+    win.source_pool_table.keyPressEvent(del_ev)
+    assert win.source_slots[0] is None
+    assert win.source_slots[1] is None
+    assert win.source_slots[3] == row3_src_before
+    assert win.target_slots[3] == row3_tgt_before
+    assert len(win.jobs) == 2
+
+    # Dropping a single new file directly onto blank slot 0 fills slot 0!
+    new_src = tmp_path / "Replacement.pdf"
+    new_src.write_bytes(src_sample.read_bytes())
+    win.add_source_files([new_src], drop_slot=0)
+    assert win.source_slots[0] == new_src
+    assert len(win.jobs) == 3
+
+    # Multi-select Remove in Paired Queue removes both selected rows
+    win.queue_table.clearSelection()
+    for r in (0, 2):
+        win.queue_table.selectionModel().select(
+            win.queue_table.model().index(r, 0),
+            QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+        )
+    win.btn_remove_job.click()
+    assert len(win.jobs) == 1
+
+    # Swap Sources <-> Targets swaps remaining files cleanly
+    prev_src_count = len(win.source_files)
+    prev_tgt_count = len(win.target_files)
+    win.btn_swap_pools.click()
+    assert len(win.source_files) == prev_tgt_count
+    assert len(win.target_files) == prev_src_count
+
+    app.processEvents()
+    win.close()
+
+
+def test_gui_resizable_headers_double_click_fit_and_persistence(
+    monkeypatch, sample_book_pair: tuple[Path, Path], tmp_path: Path
+) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("PDF_CLONER_HOME", str(tmp_path / "home"))
+
+    app = QApplication.instance() or QApplication([])
+    src_sample, _ = sample_book_pair
+
+    long_pdf = tmp_path / ("A_Very_Long_Book_Title_For_Header_Fit_Testing_" * 2 + ".pdf")
+    long_pdf.write_bytes(src_sample.read_bytes())
+
+    win = MainWindow()
+    win.add_source_files([long_pdf])
+
+    # Every table/tree must allow interactive resizing on all columns
+    for view in (
+        win.source_pool_table,
+        win.target_pool_table,
+        win.queue_table,
+        win.map_table,
+        win.outline_tree,
+        win.labels_table,
+        win.report_table,
+    ):
+        header = view.horizontalHeader() if hasattr(view, "horizontalHeader") else view.header()
+        for col in range(header.count()):
+            assert header.sectionResizeMode(col) == QHeaderView.ResizeMode.Interactive
+
+    # Shrink column 0, then trigger header divider double-click to fit content
+    src_hdr = win.source_pool_table.horizontalHeader()
+    src_hdr.resizeSection(0, 45)
+    assert src_hdr.sectionSize(0) == 45
+    src_hdr.sectionHandleDoubleClicked.emit(0)
+    fitted_width = src_hdr.sectionSize(0)
+    assert fitted_width > 120
+
+    # Collapse settings and resize splitters, then persist & verify restoration
+    win.settings_section.set_collapsed(True)
+    assert win.settings_section.is_collapsed() is True
+    win.chk_recursive_drop.setChecked(False)
+    win.close()
+
+    win2 = MainWindow()
+    assert win2.settings_section.is_collapsed() is True
+    assert win2.chk_recursive_drop.isChecked() is False
+    assert win2.source_pool_table.horizontalHeader().sectionSize(0) == fitted_width
+    app.processEvents()
+    win2.close()
+
+
+def test_gui_windows_long_path_mime_fallbacks(
+    monkeypatch, sample_book_pair: tuple[Path, Path], tmp_path: Path
+) -> None:
+    """Verify drops still work when Windows CF_HDROP fails (>260 char paths) and only FileNameW/Shell IDList Array exist."""
+    import sys
+
+    if sys.platform != "win32":
+        return
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("PDF_CLONER_HOME", str(tmp_path / "home"))
+
+    app = QApplication.instance() or QApplication([])
+    src_sample, _ = sample_book_pair
+    sample_pdf = tmp_path / "Book_Fallback.pdf"
+    sample_pdf.write_bytes(src_sample.read_bytes())
+
+    # 1. FileNameW fallback (no urls in QMimeData)
+    mime_fnw = QMimeData()
+    raw_fnw = (str(sample_pdf) + "\x00").encode("utf-16-le")
+    mime_fnw.setData(FILENAME_W_MIME, QByteArray(raw_fnw))
+    assert not mime_fnw.hasUrls()
+    assert extract_paths_from_mime(mime_fnw) == [sample_pdf]
+
+    # 2. Shell IDList Array (CIDA) fallback built via Win32 SHParseDisplayName
+    import ctypes
+    import struct
+    from ctypes import wintypes
+
+    shell32 = ctypes.windll.shell32
+    ole32 = ctypes.windll.ole32
+    shell32.SHParseDisplayName.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        wintypes.ULONG,
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    shell32.SHParseDisplayName.restype = ctypes.c_long
+    shell32.ILGetSize.argtypes = [ctypes.c_void_p]
+    shell32.ILGetSize.restype = wintypes.UINT
+    ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+
+    pidl = ctypes.c_void_p()
+    sfgao = wintypes.ULONG()
+    hr = shell32.SHParseDisplayName(str(sample_pdf), None, ctypes.byref(pidl), 0, ctypes.byref(sfgao))
+    assert hr == 0 and pidl.value
+    try:
+        pidl_size = shell32.ILGetSize(pidl)
+        child_bytes = ctypes.string_at(pidl.value, pidl_size)
+    finally:
+        ole32.CoTaskMemFree(pidl)
+
+    # CIDA with empty desktop parent PIDL (2 zero bytes) + absolute child PIDL
+    parent_bytes = b"\x00\x00"
+    off_parent = 12  # 4 (cidl) + 4 (aoffset[0]) + 4 (aoffset[1])
+    off_child = off_parent + len(parent_bytes)
+    cida_bytes = struct.pack("<III", 1, off_parent, off_child) + parent_bytes + child_bytes
+
+    mime_cida = QMimeData()
+    mime_cida.setData(SHELL_IDLIST_MIME, QByteArray(cida_bytes))
+    assert not mime_cida.hasUrls()
+
+    win = MainWindow()
+    enter_ev = QDragEnterEvent(
+        QPoint(10, 10),
+        Qt.DropAction.CopyAction,
+        mime_cida,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    win.target_pool_table.dragEnterEvent(enter_ev)
+    assert enter_ev.isAccepted()
+
+    drop_ev = QDropEvent(
+        QPointF(10.0, 10.0),
+        Qt.DropAction.CopyAction,
+        mime_cida,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    win.target_pool_table.dropEvent(drop_ev)
+    assert drop_ev.isAccepted()
+    assert win.target_files == [sample_pdf]
+
+    app.processEvents()
+    win.close()
+
+
+def test_gui_window_and_splitter_shrink_freely(monkeypatch, tmp_path: Path) -> None:
+    """Verify the window can shrink to compact sizes and the main splitter has generous range."""
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("PDF_CLONER_HOME", str(tmp_path / "home"))
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    assert win.minimumSizeHint().width() <= 800
+
+    win.resize(900, 620)
+    win.show()
+    app.processEvents()
+    assert win.width() == 900
+
+    # Drag main splitter far left and far right — both directions must move freely
+    win.main_hsplitter.setSizes([280, 620])
+    app.processEvents()
+    left_narrow = win.main_hsplitter.sizes()[0]
+
+    win.main_hsplitter.setSizes([580, 320])
+    app.processEvents()
+    left_wide = win.main_hsplitter.sizes()[0]
+
+    assert left_wide - left_narrow >= 250
     win.close()
