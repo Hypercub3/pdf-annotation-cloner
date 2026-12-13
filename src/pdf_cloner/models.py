@@ -662,3 +662,134 @@ class TransferReport:
         if category not in self.stats:
             self.stats[category] = CategoryStats()
         return self.stats[category]
+
+
+class BatchMappingMode(str, Enum):
+    """Page mapping strategy assigned to a queued batch job."""
+
+    IDENTITY = "identity"
+    OFFSET = "offset"
+    RANGES = "ranges"
+    AUTO_MATCH = "auto_match"
+    CUSTOM = "custom"
+
+
+class BatchJobStatus(str, Enum):
+    """Execution status of a queued batch job."""
+
+    PENDING = "pending"
+    RUNNING = "running"
+    DONE = "done"
+    DRY_RUN_OK = "dry_run_ok"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+_BUNDLE_SUFFIXES = (".pdfclone.zip", ".pdfclone.json", ".xfdf")
+
+
+@dataclass
+class BatchJob:
+    """Single source-to-target job in a transfer queue or batch manifest."""
+
+    source_path: Path | None = None
+    target_path: Path | None = None
+    output_path: Path | None = None
+    enabled: bool = True
+    mapping_mode: BatchMappingMode = BatchMappingMode.IDENTITY
+    offset: int = 0
+    ranges: str = ""
+    map_file: Path | None = None
+    source_password: str = ""
+    target_password: str = ""
+    in_place_override: bool | None = None
+
+    # Transient runtime state (not persisted to manifests)
+    mapping: PageMapping | None = None
+    status: BatchJobStatus = BatchJobStatus.PENDING
+    report: TransferReport | None = None
+    error: str = ""
+
+    @property
+    def is_bundle(self) -> bool:
+        """Return True when ``source_path`` points to a portable bundle or XFDF."""
+        if self.source_path is None:
+            return False
+        return self.source_path.name.lower().endswith(_BUNDLE_SUFFIXES)
+
+    def mapping_summary(self) -> str:
+        """Return a short human-readable summary of this job's page mapping."""
+        if self.mapping_mode == BatchMappingMode.CUSTOM:
+            if self.mapping is not None:
+                return f"Custom ({self.mapping.mapped_count()}/{self.mapping.source_page_count})"
+            return "Custom"
+        if self.mapping_mode == BatchMappingMode.AUTO_MATCH:
+            if self.mapping is not None:
+                return f"Auto ({self.mapping.mapped_count()}/{self.mapping.source_page_count})"
+            return "Auto-Match"
+        if self.mapping_mode == BatchMappingMode.OFFSET:
+            return f"Offset {self.offset:+d}"
+        if self.mapping_mode == BatchMappingMode.RANGES:
+            return f"Ranges: {self.ranges}" if self.ranges else "Ranges"
+        return "1:1"
+
+    def to_manifest_dict(self) -> dict[str, Any]:
+        """Serialize job configuration to a manifest dictionary (omits passwords)."""
+        data: dict[str, Any] = {
+            "source": str(self.source_path) if self.source_path is not None else None,
+            "target": str(self.target_path) if self.target_path is not None else None,
+            "output": str(self.output_path) if self.output_path is not None else None,
+        }
+        if not self.enabled:
+            data["enabled"] = False
+        if self.mapping_mode != BatchMappingMode.IDENTITY:
+            data["mapping_mode"] = self.mapping_mode.value
+        if self.offset != 0:
+            data["offset"] = self.offset
+        if self.ranges:
+            data["ranges"] = self.ranges
+        if self.map_file is not None:
+            data["map_file"] = str(self.map_file)
+        if self.in_place_override is not None:
+            data["in_place"] = self.in_place_override
+        return data
+
+    @classmethod
+    def from_manifest_dict(cls, data: dict[str, Any]) -> BatchJob:
+        """Deserialize a job from a manifest dictionary (minimal or extended)."""
+        raw_src = data.get("source")
+        raw_tgt = data.get("target")
+        raw_out = data.get("output")
+        raw_map = data.get("map_file")
+        raw_mode = data.get("mapping_mode", BatchMappingMode.IDENTITY.value)
+        try:
+            mode = BatchMappingMode(str(raw_mode))
+        except ValueError:
+            mode = BatchMappingMode.IDENTITY
+        in_place_val = data.get("in_place")
+        return cls(
+            source_path=Path(raw_src) if raw_src else None,
+            target_path=Path(raw_tgt) if raw_tgt else None,
+            output_path=Path(raw_out) if raw_out else None,
+            enabled=bool(data.get("enabled", True)),
+            mapping_mode=mode,
+            offset=int(data.get("offset", 0)),
+            ranges=str(data.get("ranges", "")),
+            map_file=Path(raw_map) if raw_map else None,
+            in_place_override=bool(in_place_val) if in_place_val is not None else None,
+        )
+
+
+@dataclass
+class BatchJobResult:
+    """Outcome of executing a single ``BatchJob``."""
+
+    index: int
+    job: BatchJob
+    report: TransferReport | None = None
+    error: Exception | None = None
+    cancelled: bool = False
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None and not self.cancelled and self.report is not None

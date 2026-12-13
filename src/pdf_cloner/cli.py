@@ -11,10 +11,18 @@ from rich.console import Console
 from rich.table import Table
 
 from pdf_cloner import __version__
-from pdf_cloner.engine import TransferEngine, load_mapping_file, save_mapping_file
+from pdf_cloner.engine import (
+    TransferEngine,
+    discover_folder_pairs,
+    load_manifest,
+    load_mapping_file,
+    save_mapping_file,
+)
 from pdf_cloner.matcher import build_offset_mapping, parse_range_rules
 from pdf_cloner.models import (
     AlignmentMode,
+    BatchJob,
+    BatchMappingMode,
     MergePolicy,
     PageMapping,
     TransferCategory,
@@ -322,56 +330,132 @@ def import_cmd(
 
 @app.command()
 def batch(
-    manifest: Optional[Path] = typer.Option(None, "--manifest", help="JSON list of {source, target, output}"),
-    source_dir: Optional[Path] = typer.Option(None, "--source-dir", help="Folder of source PDFs"),
+    manifest: Optional[Path] = typer.Option(
+        None, "--manifest", help="JSON manifest (list of jobs or {jobs: [...]})"
+    ),
+    source_dir: Optional[Path] = typer.Option(None, "--source-dir", help="Folder of source PDFs/bundles"),
     target_dir: Optional[Path] = typer.Option(None, "--target-dir", help="Folder of target PDFs"),
     output_dir: Optional[Path] = typer.Option(None, "--output-dir", help="Folder for outputs"),
-    auto_match: bool = typer.Option(False, "--auto-match"),
+    recursive: bool = typer.Option(False, "--recursive/--no-recursive", help="Recurse into subfolders"),
+    auto_match: bool = typer.Option(False, "--auto-match", help="Auto-match pages visually+text"),
+    offset: Optional[int] = typer.Option(None, "--offset", help="Default global page offset"),
+    ranges: Optional[str] = typer.Option(
+        None, "--ranges", help="Default range rules e.g. '1-10->1-10, 11-50->13-52'"
+    ),
     categories: Optional[str] = typer.Option(None, "--categories", "-c"),
+    merge: Optional[list[str]] = typer.Option(
+        None, "--merge", "-m", help="Per-category policy e.g. annotations=replace"
+    ),
     align: AlignmentMode = typer.Option(AlignmentMode.PAGE_BOX, "--align"),
-    dry_run: bool = typer.Option(False, "--dry-run"),
+    unmapped: UnmappedPolicy = typer.Option(UnmappedPolicy.PRESERVE_UNLINKED, "--unmapped"),
+    in_place: bool = typer.Option(False, "--in-place", help="Overwrite targets (creates .bak)"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview changes without writing"),
+    report_json: Optional[Path] = typer.Option(
+        None, "--report-json", help="Write batch summary JSON report to this path"
+    ),
 ) -> None:
-    """Batch-transfer customizations across multiple PDF pairs."""
-    pairs: list[tuple[Path, Path, Path | None]] = []
+    """Batch-transfer customizations across multiple PDF or bundle pairs."""
+    default_mode = BatchMappingMode.IDENTITY
+    default_offset = 0
+    default_ranges = ""
+    if auto_match:
+        default_mode = BatchMappingMode.AUTO_MATCH
+    elif ranges is not None:
+        default_mode = BatchMappingMode.RANGES
+        default_ranges = ranges
+    elif offset is not None:
+        default_mode = BatchMappingMode.OFFSET
+        default_offset = offset
+
+    jobs: list[BatchJob]
     if manifest is not None:
-        items = json.loads(manifest.read_text(encoding="utf-8"))
-        for item in items:
-            pairs.append(
-                (
-                    Path(item["source"]),
-                    Path(item["target"]),
-                    Path(item["output"]) if item.get("output") else None,
-                )
-            )
+        jobs = load_manifest(manifest)
+        if default_mode != BatchMappingMode.IDENTITY:
+            for job in jobs:
+                if job.mapping_mode == BatchMappingMode.IDENTITY:
+                    job.mapping_mode = default_mode
+                    job.offset = default_offset
+                    job.ranges = default_ranges
     elif source_dir is not None and target_dir is not None:
-        for src in sorted(source_dir.glob("*.pdf")):
-            tgt = target_dir / src.name
-            if tgt.is_file():
-                out = (output_dir / f"{tgt.stem}_cloned.pdf") if output_dir else None
-                pairs.append((src, tgt, out))
+        jobs = discover_folder_pairs(
+            source_dir,
+            target_dir,
+            output_dir,
+            recursive=recursive,
+            mapping_mode=default_mode,
+            offset=default_offset,
+            ranges=default_ranges,
+        )
     else:
         raise typer.BadParameter("Provide either --manifest or both --source-dir and --target-dir.")
 
+    active_jobs = [j for j in jobs if j.enabled]
+    if not active_jobs:
+        console.print("[yellow]No matching or enabled jobs found.[/yellow]")
+        return
+
     opts = TransferOptions(
         categories=_parse_categories(categories),
+        merge_policies=_parse_merge_policies(merge),
         alignment_mode=align,
+        unmapped_policy=unmapped,
+        in_place=in_place,
         dry_run=dry_run,
     )
     engine = TransferEngine()
-    results = engine.batch_transfer(pairs, auto_match=auto_match, options=opts)
+    results = engine.run_batch(active_jobs, options=opts)
 
     failures = 0
+    succeeded = 0
     table = Table(title="Batch Results")
     table.add_column("Source")
     table.add_column("Target")
+    table.add_column("Mapping")
     table.add_column("Status")
-    for src, tgt, res in results:
-        if isinstance(res, Exception):
-            failures += 1
-            table.add_row(src.name, tgt.name, f"[red]FAILED: {res}[/red]")
+    summary_payload: list[dict[str, object]] = []
+
+    for res in results:
+        src_name = res.job.source_path.name if res.job.source_path else "-"
+        tgt_name = res.job.target_path.name if res.job.target_path else "-"
+        map_str = res.job.mapping_summary()
+        if res.ok and res.report is not None:
+            succeeded += 1
+            tag = "DRY RUN" if res.report.dry_run else "OK"
+            table.add_row(src_name, tgt_name, map_str, f"[green]{tag} ({res.report.output_path})[/green]")
+            summary_payload.append(
+                {
+                    "source": str(res.job.source_path),
+                    "target": str(res.job.target_path),
+                    "output": str(res.report.output_path) if res.report.output_path else None,
+                    "ok": True,
+                    "dry_run": res.report.dry_run,
+                    "mapped_pages": res.report.mapped_pages,
+                    "unmapped_pages": res.report.unmapped_pages,
+                    "stats": {k.value: v.to_dict() for k, v in res.report.stats.items()},
+                }
+            )
         else:
-            table.add_row(src.name, tgt.name, f"[green]OK ({res.output_path})[/green]")
+            failures += 1
+            err_msg = str(res.error or "Cancelled")
+            table.add_row(src_name, tgt_name, map_str, f"[red]FAILED: {err_msg}[/red]")
+            summary_payload.append(
+                {
+                    "source": str(res.job.source_path) if res.job.source_path else None,
+                    "target": str(res.job.target_path) if res.job.target_path else None,
+                    "output": str(res.job.output_path) if res.job.output_path else None,
+                    "ok": False,
+                    "error": err_msg,
+                }
+            )
+
     console.print(table)
+    console.print(f"Batch complete: [green]{succeeded} succeeded[/green], [red]{failures} failed[/red]")
+
+    if report_json is not None:
+        report_json.parent.mkdir(parents=True, exist_ok=True)
+        report_json.write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")
+        console.print(f"Wrote batch report to [bold]{report_json}[/bold]")
+
     if failures:
         raise typer.Exit(code=1)
 

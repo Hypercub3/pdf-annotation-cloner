@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import io
 import json
+import threading
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import pikepdf
 
@@ -44,11 +45,17 @@ from pdf_cloner.matcher import (
     ProgressCallback,
     auto_match_pages,
     build_identity_mapping,
+    build_offset_mapping,
     estimate_content_transform,
+    parse_range_rules,
 )
 from pdf_cloner.models import (
     AlignmentMode,
     AnnotationRecord,
+    BatchJob,
+    BatchJobResult,
+    BatchJobStatus,
+    BatchMappingMode,
     LinkRecord,
     MetadataRecord,
     OutlineNode,
@@ -429,6 +436,128 @@ class TransferEngine:
 
         return report
 
+    def run_batch_job(
+        self,
+        job: BatchJob,
+        options: TransferOptions | None = None,
+        *,
+        progress_cb: ProgressCallback | None = None,
+    ) -> TransferReport:
+        """Execute a single ``BatchJob`` (PDF transfer or portable bundle import)."""
+        if job.source_path is None or job.target_path is None:
+            raise ValueError("Both source_path and target_path are required for a batch job.")
+        src = Path(job.source_path)
+        tgt = Path(job.target_path)
+        if not src.is_file():
+            raise FileNotFoundError(f"Source file not found: {src}")
+        if not tgt.is_file():
+            raise FileNotFoundError(f"Target file not found: {tgt}")
+
+        base_opts = options or TransferOptions()
+        eff_opts = (
+            replace(base_opts, in_place=job.in_place_override)
+            if job.in_place_override is not None
+            else replace(base_opts)
+        )
+
+        mapping: PageMapping | None = job.mapping
+        if mapping is None:
+            if job.map_file is not None:
+                mapping = load_mapping_file(job.map_file)
+            elif job.mapping_mode == BatchMappingMode.AUTO_MATCH and not job.is_bundle:
+                mapping = self.auto_match(
+                    src,
+                    tgt,
+                    source_password=job.source_password,
+                    target_password=job.target_password,
+                    progress_cb=progress_cb,
+                )
+                job.mapping = mapping
+            elif job.mapping_mode in (BatchMappingMode.OFFSET, BatchMappingMode.RANGES):
+                with open_pikepdf(tgt, job.target_password) as tp:
+                    tc = len(tp.pages)
+                if job.is_bundle:
+                    b_data = (
+                        load_xfdf(src)
+                        if src.name.lower().endswith(".xfdf")
+                        else load_pdfclone_bundle(src)
+                    )
+                    sc = max(b_data.page_count, len(b_data.page_geometries), 1)
+                else:
+                    with open_pikepdf(src, job.source_password) as sp:
+                        sc = len(sp.pages)
+                if job.mapping_mode == BatchMappingMode.OFFSET:
+                    mapping = build_offset_mapping(sc, tc, job.offset)
+                else:
+                    mapping = parse_range_rules(job.ranges, sc, tc)
+
+        if job.is_bundle:
+            return self.import_bundle(
+                src,
+                tgt,
+                job.output_path,
+                mapping=mapping,
+                options=eff_opts,
+                target_password=job.target_password,
+            )
+        return self.transfer(
+            src,
+            tgt,
+            job.output_path,
+            mapping=mapping,
+            options=eff_opts,
+            source_password=job.source_password,
+            target_password=job.target_password,
+        )
+
+    def run_batch(
+        self,
+        jobs: list[BatchJob],
+        *,
+        options: TransferOptions | None = None,
+        progress_cb: Callable[[int, int, str], None] | None = None,
+        item_cb: Callable[[BatchJobResult], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> list[BatchJobResult]:
+        """Execute a list of ``BatchJob`` items with progress and cancellation support."""
+        results: list[BatchJobResult] = []
+        total = len(jobs)
+        for idx, job in enumerate(jobs):
+            if cancel_event is not None and cancel_event.is_set():
+                job.status = BatchJobStatus.CANCELLED
+                job.error = "Cancelled"
+                res = BatchJobResult(index=idx, job=job, cancelled=True)
+                results.append(res)
+                if item_cb is not None:
+                    item_cb(res)
+                continue
+
+            job.status = BatchJobStatus.RUNNING
+            job.error = ""
+            src_name = job.source_path.name if job.source_path else "?"
+            if progress_cb is not None:
+                progress_cb(idx, total, f"Processing {idx + 1}/{total}: {src_name}")
+
+            try:
+                rep = self.run_batch_job(job, options=options)
+                job.report = rep
+                job.status = (
+                    BatchJobStatus.DRY_RUN_OK if rep.dry_run else BatchJobStatus.DONE
+                )
+                res = BatchJobResult(index=idx, job=job, report=rep)
+            except Exception as exc:  # noqa: BLE001
+                job.status = BatchJobStatus.FAILED
+                job.error = str(exc)
+                res = BatchJobResult(index=idx, job=job, error=exc)
+
+            results.append(res)
+            if item_cb is not None:
+                item_cb(res)
+
+        if progress_cb is not None:
+            progress_cb(total, total, "Batch complete")
+        return results
+
     def batch_transfer(
         self,
         pairs: list[tuple[Path, Path, Path | None]],
@@ -437,15 +566,126 @@ class TransferEngine:
         options: TransferOptions | None = None,
     ) -> list[tuple[Path, Path, TransferReport | Exception]]:
         """Process multiple ``(source, target, output)`` pairs."""
-        results: list[tuple[Path, Path, TransferReport | Exception]] = []
-        for src, tgt, out in pairs:
-            try:
-                mapping = self.auto_match(src, tgt) if auto_match else None
-                rep = self.transfer(src, tgt, out, mapping=mapping, options=options)
-                results.append((src, tgt, rep))
-            except Exception as exc:  # noqa: BLE001
-                results.append((src, tgt, exc))
-        return results
+        mode = BatchMappingMode.AUTO_MATCH if auto_match else BatchMappingMode.IDENTITY
+        jobs = [
+            BatchJob(
+                source_path=src,
+                target_path=tgt,
+                output_path=out,
+                mapping_mode=mode,
+            )
+            for src, tgt, out in pairs
+        ]
+        batch_results = self.run_batch(jobs, options=options)
+        out_list: list[tuple[Path, Path, TransferReport | Exception]] = []
+        for r in batch_results:
+            assert r.job.source_path is not None and r.job.target_path is not None
+            outcome: TransferReport | Exception = (
+                r.report if r.report is not None else (r.error or RuntimeError("Cancelled"))
+            )
+            out_list.append((r.job.source_path, r.job.target_path, outcome))
+        return out_list
+
+
+def _source_key_for_path(rel_path: Path) -> str | None:
+    """Return a lowercased relative stem key for PDF or portable bundle files."""
+    name_lower = rel_path.name.lower()
+    for suffix in (".pdfclone.zip", ".pdfclone.json"):
+        if name_lower.endswith(suffix):
+            stem = rel_path.name[: -len(suffix)]
+            return (rel_path.parent / stem).as_posix().lower()
+    if name_lower.endswith((".pdf", ".xfdf")):
+        return rel_path.with_suffix("").as_posix().lower()
+    return None
+
+
+def discover_folder_pairs(
+    source_dir: Path | str,
+    target_dir: Path | str,
+    output_dir: Path | str | None = None,
+    *,
+    recursive: bool = False,
+    include_bundles: bool = True,
+    mapping_mode: BatchMappingMode = BatchMappingMode.IDENTITY,
+    offset: int = 0,
+    ranges: str = "",
+) -> list[BatchJob]:
+    """Pair source PDFs/bundles in ``source_dir`` with target PDFs in ``target_dir``."""
+    src_root = Path(source_dir)
+    tgt_root = Path(target_dir)
+    out_root = Path(output_dir) if output_dir is not None else None
+    if not src_root.is_dir() or not tgt_root.is_dir():
+        return []
+
+    tgt_iter = tgt_root.rglob("*") if recursive else tgt_root.iterdir()
+    targets_by_key: dict[str, tuple[Path, Path]] = {}
+    for p in tgt_iter:
+        if p.is_file() and p.suffix.lower() == ".pdf":
+            rel = p.relative_to(tgt_root)
+            key = rel.with_suffix("").as_posix().lower()
+            targets_by_key.setdefault(key, (p, rel))
+
+    src_iter = src_root.rglob("*") if recursive else src_root.iterdir()
+    pdf_sources: dict[str, Path] = {}
+    bundle_sources: dict[str, Path] = {}
+    for p in src_iter:
+        if not p.is_file():
+            continue
+        rel = p.relative_to(src_root)
+        key = _source_key_for_path(rel)
+        if key is None or key not in targets_by_key:
+            continue
+        if p.suffix.lower() == ".pdf":
+            pdf_sources.setdefault(key, p)
+        elif include_bundles:
+            bundle_sources.setdefault(key, p)
+
+    jobs: list[BatchJob] = []
+    for key in sorted(
+        targets_by_key.keys(),
+        key=lambda k: targets_by_key[k][1].as_posix().lower(),
+    ):
+        src_file = pdf_sources.get(key) or bundle_sources.get(key)
+        if src_file is None:
+            continue
+        tgt_file, tgt_rel = targets_by_key[key]
+        out_file = (
+            (out_root / tgt_rel.parent / f"{tgt_file.stem}_cloned.pdf")
+            if out_root is not None
+            else None
+        )
+        jobs.append(
+            BatchJob(
+                source_path=src_file,
+                target_path=tgt_file,
+                output_path=out_file,
+                mapping_mode=mapping_mode,
+                offset=offset,
+                ranges=ranges,
+            )
+        )
+    return jobs
+
+
+def load_manifest(path: Path | str) -> list[BatchJob]:
+    """Load a batch manifest JSON file (supports legacy list or ``{\"jobs\": [...]}``)."""
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    items = raw.get("jobs", []) if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        raise ValueError("Manifest JSON must be a list of job objects or contain a 'jobs' list.")
+    return [BatchJob.from_manifest_dict(item) for item in items]
+
+
+def save_manifest(jobs: list[BatchJob], path: Path | str) -> Path:
+    """Save a list of ``BatchJob`` items to a JSON manifest file."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": 1,
+        "jobs": [j.to_manifest_dict() for j in jobs],
+    }
+    p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return p
 
 
 def load_mapping_file(path: Path | str) -> PageMapping:

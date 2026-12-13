@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Push-Location $Root
 try {
-    $Version = "0.1.0"
+    $Version = "1.0.0"
     $DistDir = Join-Path $Root "dist\PDFAnnotationCloner"
     $ZipPath = Join-Path $Root "dist\PDFAnnotationCloner-v$Version-win64-portable.zip"
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -10,7 +11,14 @@ from PySide6.QtCore import QThread, Signal
 from pdf_cloner.bundle import load_pdfclone_bundle, load_xfdf
 from pdf_cloner.engine import PdfInspection, TransferEngine
 from pdf_cloner.matcher import estimate_content_transform
-from pdf_cloner.models import PageMapping, TransferCategory, TransferOptions
+from pdf_cloner.models import (
+    BatchJob,
+    BatchJobResult,
+    BatchJobStatus,
+    PageMapping,
+    TransferCategory,
+    TransferOptions,
+)
 from pdf_cloner.pdf_io import open_fitz
 
 
@@ -193,3 +201,64 @@ class ExportWorker(QThread):
             self.finished_ok.emit(out)
         except Exception as exc:  # noqa: BLE001
             self.failed.emit(exc)
+
+
+class BatchTransferWorker(QThread):
+    """Background worker executing one or more ``BatchJob`` items sequentially."""
+
+    job_started = Signal(int)
+    job_progress = Signal(int, int, int, str)
+    job_finished = Signal(int, object)
+    batch_finished = Signal(list)
+
+    def __init__(
+        self,
+        indexed_jobs: list[tuple[int, BatchJob]],
+        options: TransferOptions,
+        parent: Any = None,
+    ) -> None:
+        super().__init__(parent)
+        self.indexed_jobs = indexed_jobs
+        self.options = options
+        self._cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        engine = TransferEngine()
+        results: list[tuple[int, BatchJobResult]] = []
+        for row_idx, job in self.indexed_jobs:
+            if self._cancel_event.is_set():
+                job.status = BatchJobStatus.CANCELLED
+                job.error = "Cancelled"
+                res = BatchJobResult(index=row_idx, job=job, cancelled=True)
+                results.append((row_idx, res))
+                self.job_finished.emit(row_idx, res)
+                continue
+
+            job.status = BatchJobStatus.RUNNING
+            job.error = ""
+            self.job_started.emit(row_idx)
+            try:
+                rep = engine.run_batch_job(
+                    job,
+                    self.options,
+                    progress_cb=lambda cur, tot, msg, r=row_idx: self.job_progress.emit(
+                        r, cur, tot, msg
+                    ),
+                )
+                job.report = rep
+                job.status = (
+                    BatchJobStatus.DRY_RUN_OK if rep.dry_run else BatchJobStatus.DONE
+                )
+                res = BatchJobResult(index=row_idx, job=job, report=rep)
+            except Exception as exc:  # noqa: BLE001
+                job.status = BatchJobStatus.FAILED
+                job.error = str(exc)
+                res = BatchJobResult(index=row_idx, job=job, error=exc)
+
+            results.append((row_idx, res))
+            self.job_finished.emit(row_idx, res)
+
+        self.batch_finished.emit(results)

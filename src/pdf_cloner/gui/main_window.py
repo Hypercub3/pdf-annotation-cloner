@@ -1,4 +1,4 @@
-"""Main PySide6 application window for PDF Annotation Cloner."""
+"""Main PySide6 application window for PDF Annotation Cloner (unified single & batch queue)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from typing import Any
 from PySide6.QtCore import QByteArray, Qt, Signal
 from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QFileDialog,
@@ -41,16 +42,23 @@ from PySide6.QtWidgets import (
 from pdf_cloner import __version__
 from pdf_cloner.appliers import preview_remapped_page_labels
 from pdf_cloner.bundle import ExtractedBundle
-from pdf_cloner.engine import PdfInspection, load_mapping_file, save_mapping_file
+from pdf_cloner.engine import (
+    PdfInspection,
+    load_manifest,
+    load_mapping_file,
+    save_manifest,
+    save_mapping_file,
+)
 from pdf_cloner.extractors import expand_page_labels
+from pdf_cloner.gui.dialogs import FolderPairDialog
 from pdf_cloner.gui.preview_widget import SideBySidePreviewWidget
 from pdf_cloner.gui.resources import load_app_icon
 from pdf_cloner.gui.workers import (
     AlignPageWorker,
     AutoMatchWorker,
+    BatchTransferWorker,
     ExportWorker,
     InspectWorker,
-    TransferWorker,
 )
 from pdf_cloner.matcher import (
     build_identity_mapping,
@@ -59,6 +67,10 @@ from pdf_cloner.matcher import (
 )
 from pdf_cloner.models import (
     AlignmentMode,
+    BatchJob,
+    BatchJobResult,
+    BatchJobStatus,
+    BatchMappingMode,
     MergePolicy,
     OutlineNode,
     PageLabelRule,
@@ -82,6 +94,15 @@ _CATEGORY_LABELS = {
     TransferCategory.PAGE_LABELS: "Page Labels",
     TransferCategory.ANNOTATIONS: "Comments & Annotations",
     TransferCategory.METADATA: "Metadata & Viewer Settings",
+}
+
+_STATUS_DISPLAY = {
+    BatchJobStatus.PENDING: ("Pending", None),
+    BatchJobStatus.RUNNING: ("Running...", QColor(25, 118, 210)),
+    BatchJobStatus.DONE: ("Done", QColor(46, 125, 50)),
+    BatchJobStatus.DRY_RUN_OK: ("Dry Run OK", QColor(46, 125, 50)),
+    BatchJobStatus.FAILED: ("Failed", QColor(200, 40, 40)),
+    BatchJobStatus.CANCELLED: ("Cancelled", QColor(230, 120, 20)),
 }
 
 
@@ -110,7 +131,7 @@ class FileDropLineEdit(QLineEdit):
 
 
 class MainWindow(QMainWindow):
-    """Portable PDF Annotation Cloner main window."""
+    """Portable PDF Annotation Cloner main window with unified single & batch queue."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -118,11 +139,17 @@ class MainWindow(QMainWindow):
         icon = load_app_icon()
         if not icon.isNull():
             self.setWindowIcon(icon)
-        self.resize(1240, 800)
+        self.resize(1280, 860)
         self.setAcceptDrops(True)
 
         self.settings = PortableSettings.load()
 
+        # Queue state
+        self.jobs: list[BatchJob] = []
+        self._current_job_index: int = -1
+        self._active_batch_worker: BatchTransferWorker | None = None
+
+        # Active (selected) job inspection & preview state
         self.source_path: Path | None = None
         self.target_path: Path | None = None
         self.source_password: str = ""
@@ -139,6 +166,7 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._apply_settings()
+        self._update_run_actions()
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -155,6 +183,15 @@ class MainWindow(QMainWindow):
         self.act_transfer = toolbar.addAction("Run Transfer")
         self.act_transfer.triggered.connect(lambda: self._run_transfer(dry_run=False))
 
+        self.act_run_selected = toolbar.addAction("Run Selected")
+        self.act_run_selected.triggered.connect(
+            lambda: self._run_transfer(dry_run=False, selected_only=True)
+        )
+
+        self.act_cancel = toolbar.addAction("Cancel")
+        self.act_cancel.setEnabled(False)
+        self.act_cancel.triggered.connect(self._cancel_batch)
+
         toolbar.addSeparator()
         self.act_export = toolbar.addAction("Export Bundle...")
         self.act_export.triggered.connect(self._export_bundle_dialog)
@@ -166,9 +203,79 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
         main_layout = QVBoxLayout(central)
 
-        # File pickers bar
-        files_box = QGroupBox("Files (Drag & Drop PDF or .pdfclone.zip / .pdfclone.json / .xfdf)")
-        files_form = QFormLayout(files_box)
+        self.main_vsplitter = QSplitter(Qt.Orientation.Vertical)
+        main_layout.addWidget(self.main_vsplitter, 1)
+
+        # Top: Transfer Queue + Selected Pair Files Bar
+        queue_box = QGroupBox(
+            "Transfer Queue — Single Pair or Batch (Drag & Drop PDFs, Bundles, or 2 Folders)"
+        )
+        queue_layout = QVBoxLayout(queue_box)
+
+        q_toolbar = QHBoxLayout()
+        self.btn_add_pair = QPushButton("Add Pair")
+        self.btn_add_pair.clicked.connect(self._add_blank_pair)
+        q_toolbar.addWidget(self.btn_add_pair)
+
+        self.btn_add_folders = QPushButton("Add Folders...")
+        self.btn_add_folders.clicked.connect(self._add_folders_dialog)
+        q_toolbar.addWidget(self.btn_add_folders)
+
+        self.btn_load_manifest = QPushButton("Load Manifest...")
+        self.btn_load_manifest.clicked.connect(self._load_manifest_dialog)
+        q_toolbar.addWidget(self.btn_load_manifest)
+
+        self.btn_save_manifest = QPushButton("Save Manifest...")
+        self.btn_save_manifest.clicked.connect(self._save_manifest_dialog)
+        q_toolbar.addWidget(self.btn_save_manifest)
+
+        self.btn_set_output_dir = QPushButton("Set Output Folder...")
+        self.btn_set_output_dir.clicked.connect(self._set_batch_output_folder)
+        q_toolbar.addWidget(self.btn_set_output_dir)
+
+        self.btn_apply_mapping_all = QPushButton("Apply Mapping to All")
+        self.btn_apply_mapping_all.clicked.connect(self._apply_mapping_to_all)
+        q_toolbar.addWidget(self.btn_apply_mapping_all)
+
+        self.btn_retry_failed = QPushButton("Retry Failed")
+        self.btn_retry_failed.clicked.connect(
+            lambda: self._run_transfer(dry_run=False, retry_failed_only=True)
+        )
+        q_toolbar.addWidget(self.btn_retry_failed)
+
+        q_toolbar.addStretch()
+
+        self.btn_remove_job = QPushButton("Remove")
+        self.btn_remove_job.clicked.connect(self._remove_selected_job)
+        q_toolbar.addWidget(self.btn_remove_job)
+
+        self.btn_clear_jobs = QPushButton("Clear")
+        self.btn_clear_jobs.clicked.connect(self._clear_all_jobs)
+        q_toolbar.addWidget(self.btn_clear_jobs)
+
+        queue_layout.addLayout(q_toolbar)
+
+        self.queue_table = QTableWidget(0, 6)
+        self.queue_table.setHorizontalHeaderLabels(
+            ["Run", "Source", "Target", "Mapping", "Output", "Status"]
+        )
+        self.queue_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.queue_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.queue_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        header = self.queue_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        self.queue_table.itemChanged.connect(self._on_queue_item_changed)
+        self.queue_table.currentCellChanged.connect(self._on_queue_current_cell_changed)
+        queue_layout.addWidget(self.queue_table, 1)
+
+        # Selected pair files bar
+        files_form = QFormLayout()
+        files_form.setContentsMargins(0, 4, 0, 0)
 
         src_row = QHBoxLayout()
         self.src_edit = FileDropLineEdit()
@@ -195,6 +302,7 @@ class MainWindow(QMainWindow):
         out_row = QHBoxLayout()
         self.out_edit = QLineEdit()
         self.out_edit.setPlaceholderText("Output PDF (defaults to <target>_cloned.pdf)")
+        self.out_edit.editingFinished.connect(self._on_output_edit_finished)
         btn_out = QPushButton("Browse Output...")
         btn_out.clicked.connect(self._browse_output)
         self.chk_in_place = QCheckBox("In-Place (auto .bak)")
@@ -204,11 +312,13 @@ class MainWindow(QMainWindow):
         out_row.addWidget(self.chk_in_place)
         files_form.addRow("Output:", out_row)
 
-        main_layout.addWidget(files_box)
+        queue_layout.addLayout(files_form)
+        self.main_vsplitter.addWidget(queue_box)
 
-        # Main splitter: left config, right 4-tab workspace
+        # Bottom splitter: left config, right 4-tab workspace
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
-        main_layout.addWidget(self.splitter, 1)
+        self.main_vsplitter.addWidget(self.splitter)
+        self.main_vsplitter.setSizes([210, 560])
 
         # Left panel
         left_panel = QWidget()
@@ -398,6 +508,8 @@ class MainWindow(QMainWindow):
                 pass
         if len(self.settings.splitter_sizes) == 2:
             self.splitter.setSizes(self.settings.splitter_sizes)
+        if len(self.settings.queue_splitter_sizes) == 2:
+            self.main_vsplitter.setSizes(self.settings.queue_splitter_sizes)
 
     def _save_settings(self) -> None:
         self.settings.categories = {c.value: chk.isChecked() for c, chk in self.cat_checks.items()}
@@ -411,12 +523,384 @@ class MainWindow(QMainWindow):
             bytes(self.saveGeometry())
         ).decode("ascii")
         self.settings.splitter_sizes = self.splitter.sizes()
+        self.settings.queue_splitter_sizes = self.main_vsplitter.sizes()
         self.settings.save()
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self._save_settings()
         self.preview_widget.close_docs()
         super().closeEvent(event)
+
+    # ------------------------------------------------------------------
+    # Queue Management
+    # ------------------------------------------------------------------
+
+    def _current_job(self) -> BatchJob | None:
+        if 0 <= self._current_job_index < len(self.jobs):
+            return self.jobs[self._current_job_index]
+        return None
+
+    def _ensure_current_job(self) -> BatchJob:
+        job = self._current_job()
+        if job is not None:
+            return job
+        job = BatchJob()
+        self.jobs.append(job)
+        self._refresh_queue_table()
+        self._select_job(len(self.jobs) - 1, inspect_files=False)
+        return job
+
+    def _refresh_queue_table(self) -> None:
+        self.queue_table.blockSignals(True)
+        self.queue_table.setRowCount(len(self.jobs))
+        for row, job in enumerate(self.jobs):
+            self._populate_queue_row(row, job)
+        if 0 <= self._current_job_index < len(self.jobs):
+            self.queue_table.setCurrentCell(self._current_job_index, 1)
+        self.queue_table.blockSignals(False)
+        self._update_run_actions()
+
+    def _populate_queue_row(self, row: int, job: BatchJob) -> None:
+        chk_item = QTableWidgetItem()
+        chk_item.setFlags(
+            Qt.ItemFlag.ItemIsEnabled
+            | Qt.ItemFlag.ItemIsSelectable
+            | Qt.ItemFlag.ItemIsUserCheckable
+        )
+        chk_item.setCheckState(
+            Qt.CheckState.Checked if job.enabled else Qt.CheckState.Unchecked
+        )
+
+        src_text = job.source_path.name if job.source_path else "(none)"
+        src_item = QTableWidgetItem(src_text)
+        if job.source_path:
+            src_item.setToolTip(str(job.source_path))
+
+        tgt_text = job.target_path.name if job.target_path else "(none)"
+        tgt_item = QTableWidgetItem(tgt_text)
+        if job.target_path:
+            tgt_item.setToolTip(str(job.target_path))
+
+        map_item = QTableWidgetItem(job.mapping_summary())
+
+        if self.chk_in_place.isChecked() and job.in_place_override is not False:
+            out_text = "<in-place (.bak)>"
+            out_tip = str(job.target_path) if job.target_path else ""
+        elif job.output_path is not None:
+            out_text = job.output_path.name
+            out_tip = str(job.output_path)
+        elif job.target_path is not None:
+            def_out = default_output_path(job.target_path)
+            out_text = def_out.name
+            out_tip = str(def_out)
+        else:
+            out_text = "(auto)"
+            out_tip = ""
+        out_item = QTableWidgetItem(out_text)
+        if out_tip:
+            out_item.setToolTip(out_tip)
+
+        status_label, status_color = _STATUS_DISPLAY[job.status]
+        if job.status == BatchJobStatus.FAILED and job.error:
+            status_label = f"Failed: {job.error[:40]}"
+        status_item = QTableWidgetItem(status_label)
+        if status_color is not None:
+            status_item.setForeground(status_color)
+        if job.error:
+            status_item.setToolTip(job.error)
+
+        self.queue_table.setItem(row, 0, chk_item)
+        self.queue_table.setItem(row, 1, src_item)
+        self.queue_table.setItem(row, 2, tgt_item)
+        self.queue_table.setItem(row, 3, map_item)
+        self.queue_table.setItem(row, 4, out_item)
+        self.queue_table.setItem(row, 5, status_item)
+
+    def _refresh_queue_row(self, row: int) -> None:
+        if not (0 <= row < len(self.jobs)):
+            return
+        self.queue_table.blockSignals(True)
+        self._populate_queue_row(row, self.jobs[row])
+        self.queue_table.blockSignals(False)
+        self._update_run_actions()
+
+    def _on_queue_item_changed(self, item: QTableWidgetItem) -> None:
+        if item.column() != 0:
+            return
+        row = item.row()
+        if 0 <= row < len(self.jobs):
+            self.jobs[row].enabled = item.checkState() == Qt.CheckState.Checked
+            self._update_run_actions()
+
+    def _on_queue_current_cell_changed(
+        self, current_row: int, _current_col: int, prev_row: int, _prev_col: int
+    ) -> None:
+        if current_row != prev_row and current_row != self._current_job_index:
+            self._select_job(current_row)
+
+    def _select_job(self, row: int, *, inspect_files: bool = True) -> None:
+        self._source_load_seq += 1
+        self._target_load_seq += 1
+        self.preview_widget.close_docs()
+
+        self.source_info = None
+        self.source_bundle = None
+        self.target_info = None
+        self.source_is_bundle = False
+        self.mapping = None
+        self.map_table.setRowCount(0)
+        self.outline_tree.clear()
+        self.labels_table.setRowCount(0)
+
+        if not (0 <= row < len(self.jobs)):
+            self._current_job_index = -1
+            self.source_path = None
+            self.target_path = None
+            self.source_password = ""
+            self.target_password = ""
+            self.src_edit.blockSignals(True)
+            self.tgt_edit.blockSignals(True)
+            self.out_edit.blockSignals(True)
+            self.src_edit.clear()
+            self.tgt_edit.clear()
+            self.out_edit.clear()
+            self.src_edit.blockSignals(False)
+            self.tgt_edit.blockSignals(False)
+            self.out_edit.blockSignals(False)
+            for cat, chk in self.cat_checks.items():
+                chk.setText(_CATEGORY_LABELS[cat])
+            self._clear_report_view()
+            self._update_run_actions()
+            return
+
+        self._current_job_index = row
+        self.queue_table.blockSignals(True)
+        self.queue_table.setCurrentCell(row, 1)
+        self.queue_table.blockSignals(False)
+
+        job = self.jobs[row]
+        self.source_path = job.source_path
+        self.target_path = job.target_path
+        self.source_password = job.source_password
+        self.target_password = job.target_password
+        self.source_is_bundle = job.is_bundle
+
+        self.src_edit.blockSignals(True)
+        self.tgt_edit.blockSignals(True)
+        self.out_edit.blockSignals(True)
+        self.src_edit.setText(str(job.source_path) if job.source_path else "")
+        self.tgt_edit.setText(str(job.target_path) if job.target_path else "")
+        if job.output_path is not None:
+            self.out_edit.setText(str(job.output_path))
+        elif job.target_path is not None and not self.chk_in_place.isChecked():
+            self.out_edit.setText(str(default_output_path(job.target_path)))
+        else:
+            self.out_edit.clear()
+        self.src_edit.blockSignals(False)
+        self.tgt_edit.blockSignals(False)
+        self.out_edit.blockSignals(False)
+
+        self.offset_spin.setValue(job.offset)
+        self.ranges_edit.setText(job.ranges)
+
+        for cat, chk in self.cat_checks.items():
+            chk.setText(_CATEGORY_LABELS[cat])
+
+        if job.report is not None:
+            self._render_report(job.report, switch_tab=False)
+        else:
+            self._clear_report_view()
+
+        if inspect_files:
+            if job.source_path is not None and job.source_path.is_file():
+                self._start_inspect_source(job.source_path, job.source_password)
+            if job.target_path is not None and job.target_path.is_file():
+                self._start_inspect_target(job.target_path, job.target_password)
+
+        self._update_run_actions()
+
+    def _add_blank_pair(self) -> None:
+        self.jobs.append(BatchJob())
+        self._refresh_queue_table()
+        self._select_job(len(self.jobs) - 1, inspect_files=False)
+        self.src_edit.setFocus()
+
+    def _add_folders_dialog(
+        self,
+        _checked: bool = False,
+        *,
+        source_dir: str = "",
+        target_dir: str = "",
+    ) -> None:
+        dlg = FolderPairDialog(
+            self,
+            source_dir=source_dir or self.settings.last_source_dir,
+            target_dir=target_dir or self.settings.last_target_dir,
+            output_dir=self.settings.last_output_dir,
+            default_mode=self.settings.default_batch_mapping_mode,
+        )
+        if dlg.exec() != FolderPairDialog.DialogCode.Accepted:
+            return
+        new_jobs = dlg.discovered_jobs()
+        if not new_jobs:
+            QMessageBox.information(
+                self, "No Matching Pairs", "No matching PDF or bundle pairs were found."
+            )
+            return
+        if dlg.src_dir_edit.text().strip():
+            self.settings.last_source_dir = dlg.src_dir_edit.text().strip()
+        if dlg.tgt_dir_edit.text().strip():
+            self.settings.last_target_dir = dlg.tgt_dir_edit.text().strip()
+        if dlg.out_dir_edit.text().strip():
+            self.settings.last_output_dir = dlg.out_dir_edit.text().strip()
+        self.settings.default_batch_mapping_mode = str(dlg.mode_combo.currentData())
+
+        self.add_jobs(new_jobs)
+        self.statusBar().showMessage(f"Added {len(new_jobs)} pair(s) to queue.")
+
+    def add_jobs(self, new_jobs: list[BatchJob]) -> None:
+        """Append ``new_jobs`` to the queue and select the first new row if needed."""
+        if not new_jobs:
+            return
+        start_idx = len(self.jobs)
+        self.jobs.extend(new_jobs)
+        self._refresh_queue_table()
+        if self._current_job_index < 0:
+            self._select_job(start_idx)
+
+    def _load_manifest_dialog(self) -> None:
+        start_dir = self.settings.last_manifest_dir or self.settings.last_source_dir or ""
+        fn, _ = QFileDialog.getOpenFileName(
+            self, "Load Batch Manifest", start_dir, "JSON Manifest (*.json)"
+        )
+        if not fn:
+            return
+        p = Path(fn)
+        self.settings.last_manifest_dir = str(p.parent)
+        try:
+            loaded = load_manifest(p)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "Manifest Error", str(exc))
+            return
+        self.jobs = loaded
+        self._current_job_index = -1
+        self._refresh_queue_table()
+        if self.jobs:
+            self._select_job(0)
+        else:
+            self._select_job(-1, inspect_files=False)
+        self.statusBar().showMessage(f"Loaded {len(loaded)} job(s) from {p.name}")
+
+    def _save_manifest_dialog(self) -> None:
+        if not self.jobs:
+            QMessageBox.information(self, "Save Manifest", "The queue is empty.")
+            return
+        start_dir = self.settings.last_manifest_dir or self.settings.last_output_dir or ""
+        fn, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Batch Manifest",
+            str(Path(start_dir) / "batch_manifest.json") if start_dir else "batch_manifest.json",
+            "JSON Manifest (*.json)",
+        )
+        if not fn:
+            return
+        p = Path(fn)
+        self.settings.last_manifest_dir = str(p.parent)
+        save_manifest(self.jobs, p)
+        self.statusBar().showMessage(f"Saved manifest: {p}")
+
+    def _set_batch_output_folder(self) -> None:
+        if not self.jobs:
+            return
+        chosen = QFileDialog.getExistingDirectory(
+            self, "Select Output Folder for All Queued Jobs", self.settings.last_output_dir
+        )
+        if not chosen:
+            return
+        out_dir = Path(chosen)
+        self.settings.last_output_dir = chosen
+        for job in self.jobs:
+            if job.target_path is not None:
+                job.output_path = out_dir / f"{job.target_path.stem}_cloned.pdf"
+        self._refresh_queue_table()
+        cur = self._current_job()
+        if cur is not None and cur.output_path is not None:
+            self.out_edit.blockSignals(True)
+            self.out_edit.setText(str(cur.output_path))
+            self.out_edit.blockSignals(False)
+
+    def _apply_mapping_to_all(self) -> None:
+        cur = self._current_job()
+        if cur is None or not self.jobs:
+            return
+        if cur.mapping_mode == BatchMappingMode.CUSTOM:
+            QMessageBox.information(
+                self,
+                "Apply Mapping to All",
+                "Select a rule-based mapping (1:1, Offset, Ranges, or Auto-Match) to apply across all jobs.",
+            )
+            return
+        for job in self.jobs:
+            if not job.enabled or job is cur:
+                continue
+            job.mapping_mode = cur.mapping_mode
+            job.offset = cur.offset
+            job.ranges = cur.ranges
+            job.mapping = None
+        self._refresh_queue_table()
+        self.statusBar().showMessage(
+            f"Applied mapping mode '{cur.mapping_summary()}' to all enabled jobs."
+        )
+
+    def _remove_selected_job(self) -> None:
+        row = self._current_job_index
+        if not (0 <= row < len(self.jobs)):
+            return
+        self.jobs.pop(row)
+        self._current_job_index = -1
+        self._refresh_queue_table()
+        if self.jobs:
+            self._select_job(min(row, len(self.jobs) - 1))
+        else:
+            self._select_job(-1, inspect_files=False)
+
+    def _clear_all_jobs(self) -> None:
+        self.jobs.clear()
+        self._current_job_index = -1
+        self._refresh_queue_table()
+        self._select_job(-1, inspect_files=False)
+
+    def _update_run_actions(self) -> None:
+        busy = self._active_batch_worker is not None
+        enabled_count = sum(
+            1
+            for j in self.jobs
+            if j.enabled and j.source_path is not None and j.target_path is not None
+        )
+        failed_count = sum(1 for j in self.jobs if j.status == BatchJobStatus.FAILED)
+        cur = self._current_job()
+        has_sel = cur is not None and cur.source_path is not None and cur.target_path is not None
+
+        self.act_dry_run.setEnabled(not busy and len(self.jobs) > 0)
+        self.act_transfer.setEnabled(not busy and len(self.jobs) > 0)
+        self.act_transfer.setText(
+            f"Run Batch ({enabled_count})" if enabled_count > 1 else "Run Transfer"
+        )
+        self.act_run_selected.setEnabled(not busy and has_sel)
+        self.act_cancel.setEnabled(busy)
+
+        for btn in (
+            self.btn_add_pair,
+            self.btn_add_folders,
+            self.btn_load_manifest,
+            self.btn_save_manifest,
+            self.btn_set_output_dir,
+            self.btn_apply_mapping_all,
+            self.btn_remove_job,
+            self.btn_clear_jobs,
+        ):
+            btn.setEnabled(not busy)
+        self.btn_retry_failed.setEnabled(not busy and failed_count > 0)
 
     # ------------------------------------------------------------------
     # Drag & Drop and File Loading
@@ -430,18 +914,33 @@ class MainWindow(QMainWindow):
         urls = event.mimeData().urls()
         if not urls:
             return
-        for url in urls:
-            p = Path(url.toLocalFile())
+        paths = [Path(u.toLocalFile()) for u in urls]
+        dirs = [p for p in paths if p.is_dir()]
+        if len(dirs) >= 2:
+            self._add_folders_dialog(source_dir=str(dirs[0]), target_dir=str(dirs[1]))
+            return
+        if len(dirs) == 1 and not any(p.is_file() for p in paths):
+            self._add_folders_dialog(source_dir=str(dirs[0]))
+            return
+
+        for p in paths:
             if not p.is_file():
                 continue
             lower = p.name.lower()
             if lower.endswith((".pdfclone.zip", ".pdfclone.json", ".xfdf")):
+                cur = self._current_job()
+                if cur is not None and cur.source_path is not None and cur.target_path is not None:
+                    self._add_blank_pair()
                 self.load_source(p)
             elif lower.endswith(".pdf"):
-                if self.source_path is None:
+                cur = self._current_job()
+                if cur is None or cur.source_path is None:
                     self.load_source(p)
-                else:
+                elif cur.target_path is None:
                     self.load_target(p)
+                else:
+                    self._add_blank_pair()
+                    self.load_source(p)
 
     def _browse_source(self) -> None:
         start_dir = self.settings.last_source_dir or ""
@@ -471,12 +970,21 @@ class MainWindow(QMainWindow):
         )
         if fn:
             self.out_edit.setText(fn)
+            self._on_output_edit_finished()
             self.settings.last_output_dir = str(Path(fn).parent)
 
     def _on_in_place_toggled(self, checked: bool) -> None:
         self.out_edit.setEnabled(not checked)
         if not checked and self.target_path and not self.out_edit.text().strip():
             self.out_edit.setText(str(default_output_path(self.target_path)))
+        self._refresh_queue_table()
+
+    def _on_output_edit_finished(self) -> None:
+        cur = self._current_job()
+        if cur is None:
+            return
+        cur.output_path = self._parse_path_input(self.out_edit.text())
+        self._refresh_queue_row(self._current_job_index)
 
     @staticmethod
     def _parse_path_input(text: str) -> Path | None:
@@ -498,6 +1006,15 @@ class MainWindow(QMainWindow):
         self.source_info = None
         self.source_bundle = None
         self.mapping = None
+        cur = self._current_job()
+        if cur is not None:
+            cur.source_path = None
+            cur.source_password = ""
+            cur.mapping = None
+            cur.status = BatchJobStatus.PENDING
+            cur.report = None
+            cur.error = ""
+            self._refresh_queue_row(self._current_job_index)
         if clear_text:
             self.src_edit.clear()
         for cat, chk in self.cat_checks.items():
@@ -511,6 +1028,15 @@ class MainWindow(QMainWindow):
         self.target_path = None
         self.target_password = ""
         self.target_info = None
+        cur = self._current_job()
+        if cur is not None:
+            cur.target_path = None
+            cur.target_password = ""
+            cur.mapping = None
+            cur.status = BatchJobStatus.PENDING
+            cur.report = None
+            cur.error = ""
+            self._refresh_queue_row(self._current_job_index)
         if clear_text:
             self.tgt_edit.clear()
         self.preview_widget.set_target(None, "", [])
@@ -604,17 +1130,30 @@ class MainWindow(QMainWindow):
         return True
 
     def load_source(self, path: Path, password: str = "") -> None:
-        self._source_load_seq += 1
-        seq = self._source_load_seq
+        job = self._ensure_current_job()
+        job.source_path = path
+        job.source_password = password
+        job.mapping = None
+        job.status = BatchJobStatus.PENDING
+        job.report = None
+        job.error = ""
+
         self.source_path = path
         self.source_password = password
-        self.source_is_bundle = False
+        self.source_is_bundle = job.is_bundle
         self.source_info = None
         self.source_bundle = None
+        self.src_edit.blockSignals(True)
         self.src_edit.setText(str(path))
+        self.src_edit.blockSignals(False)
         self.settings.last_source_dir = str(path.parent)
         self.settings.record_recent("source", str(path))
+        self._refresh_queue_row(self._current_job_index)
+        self._start_inspect_source(path, password)
 
+    def _start_inspect_source(self, path: Path, password: str) -> None:
+        self._source_load_seq += 1
+        seq = self._source_load_seq
         w = InspectWorker(path, password=password, parent=self)
         w.finished_ok.connect(lambda payload, s=seq: self._on_source_inspected(payload, seq=s))
         w.failed.connect(lambda exc, s=seq: self._handle_inspect_error("source", path, exc, seq=s))
@@ -622,17 +1161,30 @@ class MainWindow(QMainWindow):
         w.start()
 
     def load_target(self, path: Path, password: str = "") -> None:
-        self._target_load_seq += 1
-        seq = self._target_load_seq
+        job = self._ensure_current_job()
+        job.target_path = path
+        job.target_password = password
+        job.mapping = None
+        job.status = BatchJobStatus.PENDING
+        job.report = None
+        job.error = ""
+
         self.target_path = path
         self.target_password = password
         self.target_info = None
+        self.tgt_edit.blockSignals(True)
         self.tgt_edit.setText(str(path))
-        if not self.chk_in_place.isChecked():
+        self.tgt_edit.blockSignals(False)
+        if not self.chk_in_place.isChecked() and job.output_path is None:
             self.out_edit.setText(str(default_output_path(path)))
         self.settings.last_target_dir = str(path.parent)
         self.settings.record_recent("target", str(path))
+        self._refresh_queue_row(self._current_job_index)
+        self._start_inspect_target(path, password)
 
+    def _start_inspect_target(self, path: Path, password: str) -> None:
+        self._target_load_seq += 1
+        seq = self._target_load_seq
         w = InspectWorker(path, password=password, parent=self)
         w.finished_ok.connect(lambda payload, s=seq: self._on_target_inspected(payload, seq=s))
         w.failed.connect(lambda exc, s=seq: self._handle_inspect_error("target", path, exc, seq=s))
@@ -641,7 +1193,9 @@ class MainWindow(QMainWindow):
 
     def _track_worker(self, w: Any) -> None:
         self._active_workers.append(w)
-        w.finished.connect(lambda: self._active_workers.remove(w) if w in self._active_workers else None)
+        w.finished.connect(
+            lambda: self._active_workers.remove(w) if w in self._active_workers else None
+        )
 
     def _handle_inspect_error(
         self, role: str, path: Path, exc: Exception, *, seq: int | None = None
@@ -713,7 +1267,7 @@ class MainWindow(QMainWindow):
         for cat, chk in self.cat_checks.items():
             chk.setText(f"{_CATEGORY_LABELS[cat]} ({counts[cat]})")
 
-        self._rebuild_default_mapping()
+        self._sync_mapping_after_inspect()
         self.statusBar().showMessage(f"Loaded source: {self.source_path}")
 
     def _on_target_inspected(self, payload: tuple[str, Any], *, seq: int | None = None) -> None:
@@ -724,8 +1278,33 @@ class MainWindow(QMainWindow):
         self.preview_widget.set_target(
             info.path, self.target_password, info.page_geometries
         )
-        self._rebuild_default_mapping()
+        self._sync_mapping_after_inspect()
         self.statusBar().showMessage(f"Loaded target: {info.path} ({info.page_count} pages)")
+
+    def _sync_mapping_after_inspect(self) -> None:
+        cur = self._current_job()
+        if cur is not None and cur.mapping is not None:
+            self.mapping = cur.mapping
+            self._populate_mapping_table()
+            self._refresh_previews()
+            return
+        sc = self._source_page_count()
+        if sc <= 0:
+            return
+        tc = self.target_info.page_count if self.target_info else sc
+        if cur is not None and cur.mapping_mode == BatchMappingMode.OFFSET:
+            self.mapping = build_offset_mapping(sc, tc, cur.offset)
+            self._populate_mapping_table()
+            self._refresh_previews()
+        elif cur is not None and cur.mapping_mode == BatchMappingMode.RANGES and cur.ranges:
+            try:
+                self.mapping = parse_range_rules(cur.ranges, sc, tc)
+            except ValueError:
+                self.mapping = build_identity_mapping(sc, tc)
+            self._populate_mapping_table()
+            self._refresh_previews()
+        else:
+            self._rebuild_default_mapping()
 
     # ------------------------------------------------------------------
     # Mapping Table & Operations
@@ -815,6 +1394,11 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Invalid Page", str(exc))
                 self._populate_mapping_table()
                 return
+        cur = self._current_job()
+        if cur is not None:
+            cur.mapping_mode = BatchMappingMode.CUSTOM
+            cur.mapping = self.mapping
+            self._refresh_queue_row(self._current_job_index)
         self._populate_mapping_table()
         self._refresh_previews()
 
@@ -823,27 +1407,54 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentIndex(1)
 
     def _apply_identity_mapping(self) -> None:
+        cur = self._current_job()
+        if cur is not None:
+            cur.mapping_mode = BatchMappingMode.IDENTITY
+            cur.offset = 0
+            cur.ranges = ""
+            cur.mapping = None
+            self._refresh_queue_row(self._current_job_index)
         self._rebuild_default_mapping()
 
     def _apply_offset_mapping(self) -> None:
         sc = self._source_page_count()
         tc = self.target_info.page_count if self.target_info else sc
+        offset_val = self.offset_spin.value()
+        cur = self._current_job()
+        if cur is not None:
+            cur.mapping_mode = BatchMappingMode.OFFSET
+            cur.offset = offset_val
+            cur.mapping = None
+            self._refresh_queue_row(self._current_job_index)
         if sc <= 0:
             return
-        self.mapping = build_offset_mapping(sc, tc, self.offset_spin.value())
+        self.mapping = build_offset_mapping(sc, tc, offset_val)
         self._populate_mapping_table()
         self._refresh_previews()
 
     def _apply_range_mapping(self) -> None:
         sc = self._source_page_count()
         tc = self.target_info.page_count if self.target_info else sc
+        ranges_txt = self.ranges_edit.text().strip()
         if sc <= 0:
+            cur = self._current_job()
+            if cur is not None and ranges_txt:
+                cur.mapping_mode = BatchMappingMode.RANGES
+                cur.ranges = ranges_txt
+                cur.mapping = None
+                self._refresh_queue_row(self._current_job_index)
             return
         try:
-            self.mapping = parse_range_rules(self.ranges_edit.text(), sc, tc)
+            self.mapping = parse_range_rules(ranges_txt, sc, tc)
         except ValueError as exc:
             QMessageBox.warning(self, "Invalid Range Rules", str(exc))
             return
+        cur = self._current_job()
+        if cur is not None:
+            cur.mapping_mode = BatchMappingMode.RANGES
+            cur.ranges = ranges_txt
+            cur.mapping = None
+            self._refresh_queue_row(self._current_job_index)
         self._populate_mapping_table()
         self._refresh_previews()
 
@@ -855,6 +1466,7 @@ class MainWindow(QMainWindow):
                 self, "Auto-Match", "Auto-Match requires both a Source PDF and a Target PDF."
             )
             return
+        job_ref = self._current_job()
         self.progress_bar.setVisible(True)
         self.progress_bar.setRange(0, 100)
         self.btn_auto_match.setEnabled(False)
@@ -867,7 +1479,7 @@ class MainWindow(QMainWindow):
             parent=self,
         )
         w.progress.connect(self._on_match_progress)
-        w.finished_ok.connect(self._on_match_finished)
+        w.finished_ok.connect(lambda mapping, jr=job_ref: self._on_match_finished(mapping, jr))
         w.failed.connect(self._on_match_failed)
         self._track_worker(w)
         w.start()
@@ -877,12 +1489,18 @@ class MainWindow(QMainWindow):
             self.progress_bar.setValue(int((cur / tot) * 100))
         self.statusBar().showMessage(msg)
 
-    def _on_match_finished(self, mapping: PageMapping) -> None:
+    def _on_match_finished(self, mapping: PageMapping, job_ref: BatchJob | None = None) -> None:
         self.progress_bar.setVisible(False)
         self.btn_auto_match.setEnabled(True)
-        self.mapping = mapping
-        self._populate_mapping_table()
-        self._refresh_previews()
+        if job_ref is not None:
+            job_ref.mapping_mode = BatchMappingMode.AUTO_MATCH
+            job_ref.mapping = mapping
+            if job_ref in self.jobs:
+                self._refresh_queue_row(self.jobs.index(job_ref))
+        if job_ref is None or job_ref is self._current_job():
+            self.mapping = mapping
+            self._populate_mapping_table()
+            self._refresh_previews()
         self.statusBar().showMessage(
             f"Auto-Match complete: {mapping.mapped_count()}/{mapping.source_page_count} mapped."
         )
@@ -903,6 +1521,11 @@ class MainWindow(QMainWindow):
         fn, _ = QFileDialog.getOpenFileName(self, "Load Mapping JSON", "", "JSON (*.json)")
         if fn:
             self.mapping = load_mapping_file(Path(fn))
+            cur = self._current_job()
+            if cur is not None:
+                cur.mapping_mode = BatchMappingMode.CUSTOM
+                cur.mapping = self.mapping
+                self._refresh_queue_row(self._current_job_index)
             self._populate_mapping_table()
             self._refresh_previews()
 
@@ -939,6 +1562,11 @@ class MainWindow(QMainWindow):
         entry = self.mapping.get_entry(src_idx)
         if entry is not None:
             entry.visual_transform = vt
+        cur = self._current_job()
+        if cur is not None:
+            cur.mapping_mode = BatchMappingMode.CUSTOM
+            cur.mapping = self.mapping
+            self._refresh_queue_row(self._current_job_index)
         idx = self.align_combo.findData(AlignmentMode.CONTENT_AWARE.value)
         if idx >= 0:
             self.align_combo.setCurrentIndex(idx)
@@ -958,6 +1586,11 @@ class MainWindow(QMainWindow):
             entry = self.mapping.get_entry(src_idx)
             if entry is not None:
                 entry.visual_transform = vt
+        cur = self._current_job()
+        if cur is not None:
+            cur.mapping_mode = BatchMappingMode.CUSTOM
+            cur.mapping = self.mapping
+            self._refresh_queue_row(self._current_job_index)
 
     def _refresh_previews(self) -> None:
         self.preview_widget.set_mapping(self.mapping, self._current_alignment_mode())
@@ -1026,7 +1659,7 @@ class MainWindow(QMainWindow):
             self.labels_table.setItem(i, 1, QTableWidgetItem(lbl))
 
     # ------------------------------------------------------------------
-    # Transfer & Export Actions
+    # Transfer, Batch Execution & Export Actions
     # ------------------------------------------------------------------
 
     def _build_options(self, *, dry_run: bool) -> TransferOptions:
@@ -1041,48 +1674,168 @@ class MainWindow(QMainWindow):
             dry_run=dry_run,
         )
 
-    def _run_transfer(self, *, dry_run: bool) -> None:
-        if not self._ensure_paths_synced(need_target=True, require_inspected=True):
+    def _run_transfer(
+        self,
+        *,
+        dry_run: bool,
+        selected_only: bool = False,
+        retry_failed_only: bool = False,
+    ) -> None:
+        if self._active_batch_worker is not None:
             return
-        if self.source_path is None or self.target_path is None:
+
+        cur = self._current_job()
+        if cur is not None:
+            if not self._ensure_paths_synced(need_target=True, require_inspected=False):
+                return
+            if not self.chk_in_place.isChecked():
+                cur.output_path = self._parse_path_input(self.out_edit.text())
+            if self.mapping is not None and cur.mapping is None and cur.mapping_mode == BatchMappingMode.IDENTITY:
+                cur.mapping = self.mapping
+
+        indexed_jobs: list[tuple[int, BatchJob]] = []
+        if selected_only:
+            if cur is None or cur.source_path is None or cur.target_path is None:
+                QMessageBox.information(
+                    self, "Missing Files", "Please select a job with both Source and Target files."
+                )
+                return
+            indexed_jobs = [(self._current_job_index, cur)]
+        elif retry_failed_only:
+            indexed_jobs = [
+                (i, j)
+                for i, j in enumerate(self.jobs)
+                if j.status == BatchJobStatus.FAILED
+                and j.source_path is not None
+                and j.target_path is not None
+            ]
+        else:
+            indexed_jobs = [
+                (i, j)
+                for i, j in enumerate(self.jobs)
+                if j.enabled and j.source_path is not None and j.target_path is not None
+            ]
+
+        if not indexed_jobs:
             QMessageBox.information(
-                self, "Missing Files", "Please select both a Source and a Target file."
+                self,
+                "No Runnable Jobs",
+                "Add at least one enabled pair with both Source and Target files.",
             )
             return
-        if self.mapping is None:
-            self._rebuild_default_mapping()
-        assert self.mapping is not None
 
-        out_path = (
-            None
-            if self.chk_in_place.isChecked()
-            else self._parse_path_input(self.out_edit.text())
-        )
+        # Release open PyMuPDF preview handles before modifying/replacing target PDFs on Windows
+        self.preview_widget.close_docs()
+
         opts = self._build_options(dry_run=dry_run)
-        self.act_dry_run.setEnabled(False)
-        self.act_transfer.setEnabled(False)
-        self.statusBar().showMessage("Running dry-run..." if dry_run else "Transferring...")
-
-        w = TransferWorker(
-            self.source_path,
-            self.target_path,
-            out_path,
-            self.mapping,
-            opts,
-            is_bundle=self.source_is_bundle,
-            src_password=self.source_password,
-            tgt_password=self.target_password,
-            parent=self,
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setRange(0, max(len(indexed_jobs), 1))
+        self.progress_bar.setValue(0)
+        self.statusBar().showMessage(
+            f"Running {'dry-run' if dry_run else 'transfer'} for {len(indexed_jobs)} job(s)..."
         )
-        w.finished_ok.connect(self._on_transfer_finished)
-        w.failed.connect(self._on_transfer_failed)
+
+        w = BatchTransferWorker(indexed_jobs, opts, parent=self)
+        w.job_started.connect(self._on_batch_job_started)
+        w.job_progress.connect(self._on_batch_job_progress)
+        w.job_finished.connect(self._on_batch_job_finished)
+        w.batch_finished.connect(self._on_batch_finished)
+        self._active_batch_worker = w
         self._track_worker(w)
+        self._update_run_actions()
         w.start()
 
-    def _on_transfer_finished(self, report: TransferReport) -> None:
-        self.act_dry_run.setEnabled(True)
-        self.act_transfer.setEnabled(True)
+    def _cancel_batch(self) -> None:
+        if self._active_batch_worker is not None:
+            self._active_batch_worker.request_cancel()
+            self.act_cancel.setEnabled(False)
+            self.statusBar().showMessage("Cancelling batch after current job...")
 
+    def _on_batch_job_started(self, row_idx: int) -> None:
+        self._refresh_queue_row(row_idx)
+        job = self.jobs[row_idx]
+        name = job.target_path.name if job.target_path else f"Job {row_idx + 1}"
+        self.statusBar().showMessage(f"Processing {name}...")
+
+    def _on_batch_job_progress(self, row_idx: int, cur: int, tot: int, msg: str) -> None:
+        job = self.jobs[row_idx]
+        prefix = f"[{job.target_path.name}] " if job.target_path else ""
+        self.statusBar().showMessage(f"{prefix}{msg}")
+
+    def _on_batch_job_finished(self, row_idx: int, result: BatchJobResult) -> None:
+        self._refresh_queue_row(row_idx)
+        self.progress_bar.setValue(self.progress_bar.value() + 1)
+        if row_idx == self._current_job_index and result.report is not None:
+            self._render_report(result.report, switch_tab=False)
+
+    def _on_batch_finished(self, results: list[tuple[int, BatchJobResult]]) -> None:
+        self._active_batch_worker = None
+        self.progress_bar.setVisible(False)
+        self._update_run_actions()
+
+        # Re-open preview docs for the currently selected job if still present
+        cur = self._current_job()
+        if cur is not None:
+            if cur.source_path is not None and cur.source_path.is_file() and self.source_info is not None:
+                self.preview_widget.set_source(
+                    cur.source_path,
+                    cur.source_password,
+                    self.source_info.page_geometries,
+                    self.source_info.links,
+                    self.source_info.annotations,
+                    self.source_info.outline,
+                )
+            if cur.target_path is not None and cur.target_path.is_file() and self.target_info is not None:
+                self.preview_widget.set_target(
+                    cur.target_path,
+                    cur.target_password,
+                    self.target_info.page_geometries,
+                )
+            self.preview_widget.set_mapping(self.mapping, self._current_alignment_mode())
+
+        if len(results) == 1:
+            _row_idx, res = results[0]
+            if res.ok and res.report is not None:
+                self._render_report(res.report, switch_tab=True)
+                self.statusBar().showMessage(
+                    "Dry run complete." if res.report.dry_run else f"Saved: {res.report.output_path}"
+                )
+            else:
+                err_msg = str(res.error or "Cancelled")
+                self.log_text.setPlainText(f"FAILED: {err_msg}")
+                self.tabs.setCurrentIndex(3)
+                QMessageBox.critical(self, "Transfer Failed", err_msg)
+            return
+
+        succeeded = sum(1 for _, r in results if r.ok)
+        failed = sum(1 for _, r in results if r.error is not None)
+        cancelled = sum(1 for _, r in results if r.cancelled)
+
+        lines = [
+            f"Batch Summary: {succeeded} succeeded, {failed} failed, {cancelled} cancelled",
+            "-" * 60,
+        ]
+        for _row_idx, res in results:
+            tgt = res.job.target_path.name if res.job.target_path else "?"
+            if res.ok and res.report is not None:
+                mode = "DRY RUN" if res.report.dry_run else "SAVED"
+                lines.append(f"[OK - {mode}] {tgt} -> {res.report.output_path}")
+            elif res.cancelled:
+                lines.append(f"[CANCELLED] {tgt}")
+            else:
+                lines.append(f"[FAILED] {tgt}: {res.error}")
+
+        self.log_text.setPlainText("\n".join(lines))
+        self.tabs.setCurrentIndex(3)
+        self.statusBar().showMessage(
+            f"Batch complete: {succeeded} succeeded, {failed} failed, {cancelled} cancelled."
+        )
+
+    def _clear_report_view(self) -> None:
+        self.report_table.setRowCount(0)
+        self.log_text.clear()
+
+    def _render_report(self, report: TransferReport, *, switch_tab: bool = True) -> None:
         rows = [
             (cat, report.stats[cat])
             for cat in TransferCategory
@@ -1108,15 +1861,8 @@ class MainWindow(QMainWindow):
         for w in report.warnings:
             lines.append(f"WARNING: {w}")
         self.log_text.setPlainText("\n".join(lines))
-        self.tabs.setCurrentIndex(3)
-        self.statusBar().showMessage(
-            "Dry run complete." if report.dry_run else f"Saved: {report.output_path}"
-        )
-
-    def _on_transfer_failed(self, exc: Exception) -> None:
-        self.act_dry_run.setEnabled(True)
-        self.act_transfer.setEnabled(True)
-        QMessageBox.critical(self, "Transfer Failed", str(exc))
+        if switch_tab:
+            self.tabs.setCurrentIndex(3)
 
     def _export_bundle_dialog(self) -> None:
         if not self._ensure_paths_synced(need_target=False, require_inspected=True):

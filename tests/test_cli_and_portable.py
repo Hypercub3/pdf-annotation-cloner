@@ -97,10 +97,57 @@ def test_cli_batch_manifest(sample_book_pair: tuple[Path, Path], tmp_path: Path)
 
 def test_portable_settings_isolation(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("PDF_CLONER_HOME", str(tmp_path))
-    s = PortableSettings(alignment_mode="content_aware", in_place=True)
+    s = PortableSettings(
+        alignment_mode="content_aware",
+        in_place=True,
+        last_manifest_dir="C:/manifests",
+        default_batch_mapping_mode="auto_match",
+        queue_splitter_sizes=[240, 520],
+    )
     assert s.save() is True
     cfg = tmp_path / "config" / "settings.json"
     assert cfg.is_file()
     loaded = PortableSettings.load()
     assert loaded.alignment_mode == "content_aware"
     assert loaded.in_place is True
+    assert loaded.last_manifest_dir == "C:/manifests"
+    assert loaded.default_batch_mapping_mode == "auto_match"
+    assert loaded.queue_splitter_sizes == [240, 520]
+
+
+def test_cli_batch_folder_recursive_offset_and_report_json(
+    sample_book_pair: tuple[Path, Path], tmp_path: Path
+) -> None:
+    src, tgt = sample_book_pair
+    src_dir = tmp_path / "src" / "Sub"
+    tgt_dir = tmp_path / "tgt" / "Sub"
+    out_dir = tmp_path / "out"
+    src_dir.mkdir(parents=True)
+    tgt_dir.mkdir(parents=True)
+    (src_dir / "Book.pdf").write_bytes(src.read_bytes())
+    (tgt_dir / "Book.pdf").write_bytes(tgt.read_bytes())
+    report_json = tmp_path / "report.json"
+
+    res = runner.invoke(
+        app,
+        [
+            "batch",
+            "--source-dir",
+            str(tmp_path / "src"),
+            "--target-dir",
+            str(tmp_path / "tgt"),
+            "--output-dir",
+            str(out_dir),
+            "--recursive",
+            "--offset",
+            "1",
+            "--report-json",
+            str(report_json),
+        ],
+    )
+    assert res.exit_code == 0
+    assert (out_dir / "Sub" / "Book_cloned.pdf").is_file()
+    assert report_json.is_file()
+    data = json.loads(report_json.read_text(encoding="utf-8"))
+    assert len(data) == 1
+    assert data[0]["ok"] is True

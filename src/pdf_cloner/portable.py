@@ -39,6 +39,8 @@ class PortableSettings:
     last_target_dir: str = ""
     last_output_dir: str = ""
     last_bundle_dir: str = ""
+    last_manifest_dir: str = ""
+    default_batch_mapping_mode: str = "identity"
     alignment_mode: str = "page_box"
     unmapped_policy: str = "preserve_unlinked"
     categories: dict[str, bool] = field(
@@ -62,6 +64,7 @@ class PortableSettings:
     in_place: bool = False
     window_geometry_b64: str = ""
     splitter_sizes: list[int] = field(default_factory=lambda: [340, 860])
+    queue_splitter_sizes: list[int] = field(default_factory=lambda: [210, 560])
     recent_sources: list[str] = field(default_factory=list)
     recent_targets: list[str] = field(default_factory=list)
 
@@ -87,6 +90,8 @@ class PortableSettings:
             "last_target_dir",
             "last_output_dir",
             "last_bundle_dir",
+            "last_manifest_dir",
+            "default_batch_mapping_mode",
             "alignment_mode",
             "unmapped_policy",
             "in_place",
@@ -105,10 +110,10 @@ class PortableSettings:
                 if k in defaults.merge_policies and isinstance(v, str):
                     defaults.merge_policies[k] = v
 
-        if isinstance(raw.get("splitter_sizes"), list) and all(
-            isinstance(x, int) for x in raw["splitter_sizes"]
-        ):
-            defaults.splitter_sizes = raw["splitter_sizes"]
+        for list_attr in ("splitter_sizes", "queue_splitter_sizes"):
+            val = raw.get(list_attr)
+            if isinstance(val, list) and all(isinstance(x, int) for x in val):
+                setattr(defaults, list_attr, val)
 
         for list_key in ("recent_sources", "recent_targets"):
             val = raw.get(list_key)

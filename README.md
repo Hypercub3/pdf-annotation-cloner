@@ -22,6 +22,9 @@ A **portable Windows GUI & CLI utility** for transferring book customizations â€
   - `.xfdf` (ISO 19444-1 comments/annotations interoperability)
 - **Desktop GUI & CLI**:
   - Windows desktop GUI with editable and drag-and-drop source/target file path inputs, live side-by-side alignment preview, and full CLI (`inspect`, `match`, `transfer`, `export`, `import`, `batch`).
+- **Unified Single & Batch Queue GUI**:
+  - Single-pair transfers work identically to before (drag & drop or browse a source + target), while **Add Folders...**, **Load/Save Manifest**, **Apply Mapping to All**, **Cancel**, and **Retry Failed** let you queue and inspect arbitrarily many PDFs or portable bundles in one workspace.
+  - Click any row in the queue to inspect its Page Mapping, Visual Preview & Alignment, Outline & Page Labels, or Dry-Run Report.
 - **Fully Portable**:
   - Settings are stored in `./config/settings.json` next to the executable (never writes to `%APPDATA%` or the Windows Registry).
   - Safe output by default (`<target>_cloned.pdf`); explicit `--in-place` creates an automatic `.bak` backup.
@@ -31,7 +34,7 @@ A **portable Windows GUI & CLI utility** for transferring book customizations â€
 ## Quick Start
 
 ### Portable Windows Release (`.zip`)
-1. Download and extract [`PDFAnnotationCloner-v0.1.0-win64-portable.zip`](https://github.com/Hypercub3/pdf-annotation-cloner/releases/latest).
+1. Download and extract [`PDFAnnotationCloner-v1.0.0-win64-portable.zip`](https://github.com/Hypercub3/pdf-annotation-cloner/releases/latest).
 2. Double-click `PDFAnnotationCloner.exe` for the desktop GUI, or run `pdf-cloner.exe --help` from a terminal.
 
 ### Running from Python Source
@@ -57,8 +60,11 @@ pdf-cloner transfer source.pdf target.pdf --ranges "1-12->1-12, 13-400->15-402" 
 pdf-cloner export source.pdf book.pdfclone.zip
 pdf-cloner import book.pdfclone.zip target.pdf --offset 2
 
-# Batch transfer a folder of matching filenames
-pdf-cloner batch --source-dir .\annotated --target-dir .\clean --output-dir .\out --auto-match
+# Batch transfer a folder of matching filenames (recursive, with JSON summary report)
+pdf-cloner batch --source-dir .\annotated --target-dir .\clean --output-dir .\out --recursive --auto-match --report-json batch_report.json
+
+# Batch transfer using a manifest file and global offset
+pdf-cloner batch --manifest batch_manifest.json --offset 2 --in-place
 ```
 
 ## Running Tests
@@ -72,4 +78,4 @@ python -m pytest
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/build_release.ps1
 ```
-Output is written to `dist/PDFAnnotationCloner-v0.1.0-win64-portable.zip`.
+Output is written to `dist/PDFAnnotationCloner-v1.0.0-win64-portable.zip`.
