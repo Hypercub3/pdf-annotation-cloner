@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QByteArray, Qt
+from PySide6.QtCore import QByteArray, Qt, Signal
 from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -85,6 +85,30 @@ _CATEGORY_LABELS = {
 }
 
 
+class FileDropLineEdit(QLineEdit):
+    """Editable QLineEdit that intercepts file drops instead of inserting file:// URIs."""
+
+    file_dropped = Signal(Path)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # type: ignore[override]
+        if event.mimeData().hasUrls() and any(
+            Path(u.toLocalFile()).is_file() for u in event.mimeData().urls()
+        ):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:  # type: ignore[override]
+        if event.mimeData().hasUrls():
+            for u in event.mimeData().urls():
+                p = Path(u.toLocalFile())
+                if p.is_file():
+                    self.file_dropped.emit(p)
+                    event.acceptProposedAction()
+                    return
+        super().dropEvent(event)
+
+
 class MainWindow(QMainWindow):
     """Portable PDF Annotation Cloner main window."""
 
@@ -108,6 +132,8 @@ class MainWindow(QMainWindow):
         self.source_bundle: ExtractedBundle | None = None
         self.target_info: PdfInspection | None = None
         self.mapping: PageMapping | None = None
+        self._source_load_seq: int = 0
+        self._target_load_seq: int = 0
 
         self._active_workers: list[Any] = []
 
@@ -145,9 +171,10 @@ class MainWindow(QMainWindow):
         files_form = QFormLayout(files_box)
 
         src_row = QHBoxLayout()
-        self.src_edit = QLineEdit()
+        self.src_edit = FileDropLineEdit()
         self.src_edit.setPlaceholderText("Source PDF or Portable Bundle (.pdfclone.zip / .json / .xfdf)")
-        self.src_edit.setReadOnly(True)
+        self.src_edit.editingFinished.connect(self._on_source_edit_finished)
+        self.src_edit.file_dropped.connect(self.load_source)
         btn_src = QPushButton("Browse Source...")
         btn_src.clicked.connect(self._browse_source)
         src_row.addWidget(self.src_edit, 1)
@@ -155,9 +182,10 @@ class MainWindow(QMainWindow):
         files_form.addRow("Source:", src_row)
 
         tgt_row = QHBoxLayout()
-        self.tgt_edit = QLineEdit()
+        self.tgt_edit = FileDropLineEdit()
         self.tgt_edit.setPlaceholderText("Target PDF (book version to receive customizations)")
-        self.tgt_edit.setReadOnly(True)
+        self.tgt_edit.editingFinished.connect(self._on_target_edit_finished)
+        self.tgt_edit.file_dropped.connect(self.load_target)
         btn_tgt = QPushButton("Browse Target...")
         btn_tgt.clicked.connect(self._browse_target)
         tgt_row.addWidget(self.tgt_edit, 1)
@@ -450,22 +478,155 @@ class MainWindow(QMainWindow):
         if not checked and self.target_path and not self.out_edit.text().strip():
             self.out_edit.setText(str(default_output_path(self.target_path)))
 
+    @staticmethod
+    def _parse_path_input(text: str) -> Path | None:
+        cleaned = text.strip()
+        if len(cleaned) >= 2 and (
+            (cleaned[0] == '"' and cleaned[-1] == '"')
+            or (cleaned[0] == "'" and cleaned[-1] == "'")
+        ):
+            cleaned = cleaned[1:-1].strip()
+        if not cleaned:
+            return None
+        return Path(cleaned).expanduser()
+
+    def _clear_source(self, *, clear_text: bool = False) -> None:
+        self._source_load_seq += 1
+        self.source_path = None
+        self.source_password = ""
+        self.source_is_bundle = False
+        self.source_info = None
+        self.source_bundle = None
+        self.mapping = None
+        if clear_text:
+            self.src_edit.clear()
+        for cat, chk in self.cat_checks.items():
+            chk.setText(_CATEGORY_LABELS[cat])
+        self.map_table.setRowCount(0)
+        self.preview_widget.set_source(None, "", [], [], [], [])
+        self._refresh_previews()
+
+    def _clear_target(self, *, clear_text: bool = False) -> None:
+        self._target_load_seq += 1
+        self.target_path = None
+        self.target_password = ""
+        self.target_info = None
+        if clear_text:
+            self.tgt_edit.clear()
+        self.preview_widget.set_target(None, "", [])
+        if self._source_page_count() > 0:
+            self._rebuild_default_mapping()
+        else:
+            self.mapping = None
+            self.map_table.setRowCount(0)
+            self._refresh_previews()
+
+    def _on_source_edit_finished(self) -> None:
+        path = self._parse_path_input(self.src_edit.text())
+        if path is None:
+            if (
+                self.source_path is not None
+                or self.source_info is not None
+                or self.source_bundle is not None
+            ):
+                self._clear_source(clear_text=False)
+                self.statusBar().showMessage("Source cleared.")
+            return
+        if self.src_edit.text() != str(path):
+            self.src_edit.setText(str(path))
+        if self.source_path is not None and path == self.source_path:
+            return
+        if path.is_file():
+            self.load_source(path)
+        else:
+            self._clear_source(clear_text=False)
+            self.statusBar().showMessage(f"Source file not found: {path}")
+
+    def _on_target_edit_finished(self) -> None:
+        path = self._parse_path_input(self.tgt_edit.text())
+        if path is None:
+            if self.target_path is not None or self.target_info is not None:
+                self._clear_target(clear_text=False)
+                self.statusBar().showMessage("Target cleared.")
+            return
+        if self.tgt_edit.text() != str(path):
+            self.tgt_edit.setText(str(path))
+        if self.target_path is not None and path == self.target_path:
+            return
+        if path.is_file():
+            self.load_target(path)
+        else:
+            self._clear_target(clear_text=False)
+            self.statusBar().showMessage(f"Target file not found: {path}")
+
+    def _ensure_paths_synced(self, *, need_target: bool, require_inspected: bool = False) -> bool:
+        src_path = self._parse_path_input(self.src_edit.text())
+        if src_path is None:
+            if self.source_path is not None:
+                self._clear_source(clear_text=False)
+        elif not src_path.is_file():
+            self._clear_source(clear_text=False)
+            QMessageBox.warning(self, "Invalid Source File", f"Source file not found:\n{src_path}")
+            return False
+        elif self.source_path != src_path:
+            self.load_source(src_path)
+
+        if need_target:
+            tgt_path = self._parse_path_input(self.tgt_edit.text())
+            if tgt_path is None:
+                if self.target_path is not None:
+                    self._clear_target(clear_text=False)
+            elif not tgt_path.is_file():
+                self._clear_target(clear_text=False)
+                QMessageBox.warning(self, "Invalid Target File", f"Target file not found:\n{tgt_path}")
+                return False
+            elif self.target_path != tgt_path:
+                self.load_target(tgt_path)
+
+        if require_inspected:
+            src_ready = (
+                self.source_path is None
+                or self.source_info is not None
+                or self.source_bundle is not None
+            )
+            tgt_ready = (
+                not need_target
+                or self.target_path is None
+                or self.target_info is not None
+            )
+            if not (src_ready and tgt_ready):
+                QMessageBox.information(
+                    self,
+                    "Loading Files",
+                    "Still inspecting the selected file(s). Please wait a moment and try again.",
+                )
+                return False
+        return True
+
     def load_source(self, path: Path, password: str = "") -> None:
+        self._source_load_seq += 1
+        seq = self._source_load_seq
         self.source_path = path
         self.source_password = password
+        self.source_is_bundle = False
+        self.source_info = None
+        self.source_bundle = None
         self.src_edit.setText(str(path))
         self.settings.last_source_dir = str(path.parent)
         self.settings.record_recent("source", str(path))
 
         w = InspectWorker(path, password=password, parent=self)
-        w.finished_ok.connect(self._on_source_inspected)
-        w.failed.connect(lambda exc: self._handle_inspect_error("source", path, exc))
+        w.finished_ok.connect(lambda payload, s=seq: self._on_source_inspected(payload, seq=s))
+        w.failed.connect(lambda exc, s=seq: self._handle_inspect_error("source", path, exc, seq=s))
         self._track_worker(w)
         w.start()
 
     def load_target(self, path: Path, password: str = "") -> None:
+        self._target_load_seq += 1
+        seq = self._target_load_seq
         self.target_path = path
         self.target_password = password
+        self.target_info = None
         self.tgt_edit.setText(str(path))
         if not self.chk_in_place.isChecked():
             self.out_edit.setText(str(default_output_path(path)))
@@ -473,8 +634,8 @@ class MainWindow(QMainWindow):
         self.settings.record_recent("target", str(path))
 
         w = InspectWorker(path, password=password, parent=self)
-        w.finished_ok.connect(self._on_target_inspected)
-        w.failed.connect(lambda exc: self._handle_inspect_error("target", path, exc))
+        w.finished_ok.connect(lambda payload, s=seq: self._on_target_inspected(payload, seq=s))
+        w.failed.connect(lambda exc, s=seq: self._handle_inspect_error("target", path, exc, seq=s))
         self._track_worker(w)
         w.start()
 
@@ -482,7 +643,13 @@ class MainWindow(QMainWindow):
         self._active_workers.append(w)
         w.finished.connect(lambda: self._active_workers.remove(w) if w in self._active_workers else None)
 
-    def _handle_inspect_error(self, role: str, path: Path, exc: Exception) -> None:
+    def _handle_inspect_error(
+        self, role: str, path: Path, exc: Exception, *, seq: int | None = None
+    ) -> None:
+        if seq is not None:
+            expected = self._source_load_seq if role == "source" else self._target_load_seq
+            if seq != expected:
+                return
         if isinstance(exc, (PdfPasswordRequiredError, PdfInvalidPasswordError)):
             msg = (
                 f"Enter password for {role} PDF ({path.name}):"
@@ -500,7 +667,9 @@ class MainWindow(QMainWindow):
             return
         QMessageBox.critical(self, "Error Loading File", str(exc))
 
-    def _on_source_inspected(self, payload: tuple[str, Any]) -> None:
+    def _on_source_inspected(self, payload: tuple[str, Any], *, seq: int | None = None) -> None:
+        if seq is not None and seq != self._source_load_seq:
+            return
         kind, data = payload
         if kind == "bundle":
             self.source_is_bundle = True
@@ -547,7 +716,9 @@ class MainWindow(QMainWindow):
         self._rebuild_default_mapping()
         self.statusBar().showMessage(f"Loaded source: {self.source_path}")
 
-    def _on_target_inspected(self, payload: tuple[str, Any]) -> None:
+    def _on_target_inspected(self, payload: tuple[str, Any], *, seq: int | None = None) -> None:
+        if seq is not None and seq != self._target_load_seq:
+            return
         _, info = payload
         self.target_info = info
         self.preview_widget.set_target(
@@ -677,6 +848,8 @@ class MainWindow(QMainWindow):
         self._refresh_previews()
 
     def _run_auto_match(self) -> None:
+        if not self._ensure_paths_synced(need_target=True, require_inspected=True):
+            return
         if self.source_is_bundle or self.source_path is None or self.target_path is None:
             QMessageBox.information(
                 self, "Auto-Match", "Auto-Match requires both a Source PDF and a Target PDF."
@@ -869,6 +1042,8 @@ class MainWindow(QMainWindow):
         )
 
     def _run_transfer(self, *, dry_run: bool) -> None:
+        if not self._ensure_paths_synced(need_target=True, require_inspected=True):
+            return
         if self.source_path is None or self.target_path is None:
             QMessageBox.information(
                 self, "Missing Files", "Please select both a Source and a Target file."
@@ -881,7 +1056,7 @@ class MainWindow(QMainWindow):
         out_path = (
             None
             if self.chk_in_place.isChecked()
-            else (Path(self.out_edit.text().strip()) if self.out_edit.text().strip() else None)
+            else self._parse_path_input(self.out_edit.text())
         )
         opts = self._build_options(dry_run=dry_run)
         self.act_dry_run.setEnabled(False)
@@ -944,6 +1119,8 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, "Transfer Failed", str(exc))
 
     def _export_bundle_dialog(self) -> None:
+        if not self._ensure_paths_synced(need_target=False, require_inspected=True):
+            return
         if self.source_path is None or self.source_is_bundle:
             QMessageBox.information(
                 self, "Export Bundle", "Select a Source PDF first to export its customizations."
@@ -971,8 +1148,8 @@ class MainWindow(QMainWindow):
         w.start()
 
     def _open_output_folder(self) -> None:
-        txt = self.out_edit.text().strip()
-        folder = Path(txt).parent if txt else (self.target_path.parent if self.target_path else None)
+        parsed = self._parse_path_input(self.out_edit.text())
+        folder = parsed.parent if parsed else (self.target_path.parent if self.target_path else None)
         if folder and folder.exists():
             if os.name == "nt":
                 os.startfile(str(folder))  # type: ignore[attr-defined]
