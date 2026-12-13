@@ -35,7 +35,7 @@ A **portable Windows GUI & CLI utility** for transferring book customizations â€
 ## Quick Start
 
 ### Portable Windows Release (`.zip`)
-1. Download and extract [`PDFAnnotationCloner-v1.0.1-win64-portable.zip`](https://github.com/Hypercub3/pdf-annotation-cloner/releases/latest).
+1. Download and extract [`PDFAnnotationCloner-v1.2.0-win64-portable.zip`](https://github.com/Hypercub3/pdf-annotation-cloner/releases/latest).
 2. Double-click `PDFAnnotationCloner.exe` for the desktop GUI, or run `pdf-cloner.exe --help` from a terminal.
 
 ### Running from Python Source
@@ -79,4 +79,4 @@ python -m pytest
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/build_release.ps1
 ```
-Output is written to `dist/PDFAnnotationCloner-v1.0.1-win64-portable.zip`.
+Output is written to `dist/PDFAnnotationCloner-v1.2.0-win64-portable.zip`.
