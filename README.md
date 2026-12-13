@@ -22,9 +22,10 @@ A **portable Windows GUI & CLI utility** for transferring book customizations â€
   - `.xfdf` (ISO 19444-1 comments/annotations interoperability)
 - **Desktop GUI & CLI**:
   - Windows desktop GUI with editable and drag-and-drop source/target file path inputs, live side-by-side alignment preview, and full CLI (`inspect`, `match`, `transfer`, `export`, `import`, `batch`).
-- **Unified Single & Batch Queue GUI**:
-  - Single-pair transfers work identically to before (drag & drop or browse a source + target), while **Add Folders...**, **Load/Save Manifest**, **Apply Mapping to All**, **Cancel**, and **Retry Failed** let you queue and inspect arbitrarily many PDFs or portable bundles in one workspace.
-  - Click any row in the queue to inspect its Page Mapping, Visual Preview & Alignment, Outline & Page Labels, or Dry-Run Report.
+- **Unified Side-by-Side Pairing & Batch Queue GUI**:
+  - Dedicated **Source** and **Target** boxes aligned row-for-row with synchronized scrolling, internal drag-to-reorder, cross-box drag-to-pair, and blank spacer slots so removing or keeping unmatched files never shifts unrelated pairs.
+  - On-demand multi-tier **Auto-Pair** (`Pinned -> Exact -> Normalized -> Fuzzy`) with manual **Link Selected**, **Unlink**, and **Swap Sâ†”T** controls, plus a **Paired Transfer Queue** supporting **Batch** actions (**Add Folders...**, **Load/Save Manifest**, **Apply Mapping to All**, **Cancel**, **Retry Failed**) and per-row inspection.
+  - Responsive layout with wrapping toolbars, collapsible **Transfer Settings** bar, interactive column headers with double-click fit-to-content, persisted pane/column widths in `config/settings.json`, and Windows `>260`-character long-path drag-and-drop support.
 - **Fully Portable**:
   - Settings are stored in `./config/settings.json` next to the executable (never writes to `%APPDATA%` or the Windows Registry).
   - Safe output by default (`<target>_cloned.pdf`); explicit `--in-place` creates an automatic `.bak` backup.
@@ -34,14 +35,14 @@ A **portable Windows GUI & CLI utility** for transferring book customizations â€
 ## Quick Start
 
 ### Portable Windows Release (`.zip`)
-1. Download and extract [`PDFAnnotationCloner-v1.0.0-win64-portable.zip`](https://github.com/Hypercub3/pdf-annotation-cloner/releases/latest).
+1. Download and extract [`PDFAnnotationCloner-v1.0.1-win64-portable.zip`](https://github.com/Hypercub3/pdf-annotation-cloner/releases/latest).
 2. Double-click `PDFAnnotationCloner.exe` for the desktop GUI, or run `pdf-cloner.exe --help` from a terminal.
 
 ### Running from Python Source
 ```powershell
 pip install -e .
 python -m pdf_cloner.gui.app
-# or double-click PDFAnnotationCloner.exe in the repo root, or use run_gui.bat / run_cli.bat
+# or double-click PDFAnnotationCloner.exe in the repo root (prefers live Python source via .venv/PATH before dist/), or use run_gui.bat / run_cli.bat
 ```
 
 ## CLI Examples
@@ -78,4 +79,4 @@ python -m pytest
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/build_release.ps1
 ```
-Output is written to `dist/PDFAnnotationCloner-v1.0.0-win64-portable.zip`.
+Output is written to `dist/PDFAnnotationCloner-v1.0.1-win64-portable.zip`.

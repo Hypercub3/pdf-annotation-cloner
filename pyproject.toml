@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pdf-annotation-cloner"
-version = "1.0.0"
+version = "1.0.1"
 description = "Portable Windows GUI & CLI for transferring outlines, links, page labels, comments/annotations, and metadata between different versions of the same PDF book."
 readme = "README.md"
 requires-python = ">=3.11"
