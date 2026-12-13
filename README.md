@@ -20,6 +20,8 @@ A **portable Windows GUI & CLI utility** for transferring book customizations â€
   - `.pdfclone.zip` (lossless native bundle with tiny `donor.pdf` carrying raw annotation/link objects)
   - `.pdfclone.json` (single human-readable JSON file)
   - `.xfdf` (ISO 19444-1 comments/annotations interoperability)
+- **Desktop GUI & CLI**:
+  - Windows desktop GUI with editable and drag-and-drop source/target file path inputs, live side-by-side alignment preview, and full CLI (`inspect`, `match`, `transfer`, `export`, `import`, `batch`).
 - **Fully Portable**:
   - Settings are stored in `./config/settings.json` next to the executable (never writes to `%APPDATA%` or the Windows Registry).
   - Safe output by default (`<target>_cloned.pdf`); explicit `--in-place` creates an automatic `.bak` backup.
@@ -29,7 +31,7 @@ A **portable Windows GUI & CLI utility** for transferring book customizations â€
 ## Quick Start
 
 ### Portable Windows Release (`.zip`)
-1. Download and extract `PDFAnnotationCloner-v0.1.0-win64-portable.zip`.
+1. Download and extract [`PDFAnnotationCloner-v0.1.0-win64-portable.zip`](https://github.com/Hypercub3/pdf-annotation-cloner/releases/latest).
 2. Double-click `PDFAnnotationCloner.exe` for the desktop GUI, or run `pdf-cloner.exe --help` from a terminal.
 
 ### Running from Python Source
@@ -57,6 +59,12 @@ pdf-cloner import book.pdfclone.zip target.pdf --offset 2
 
 # Batch transfer a folder of matching filenames
 pdf-cloner batch --source-dir .\annotated --target-dir .\clean --output-dir .\out --auto-match
+```
+
+## Running Tests
+
+```powershell
+python -m pytest
 ```
 
 ## Building the Portable `.zip` Release
