@@ -100,6 +100,7 @@ def test_portable_settings_isolation(monkeypatch, tmp_path: Path) -> None:
     s = PortableSettings(
         alignment_mode="content_aware",
         in_place=True,
+        create_backup=False,
         last_manifest_dir="C:/manifests",
         default_batch_mapping_mode="auto_match",
         queue_splitter_sizes=[240, 520],
@@ -110,6 +111,7 @@ def test_portable_settings_isolation(monkeypatch, tmp_path: Path) -> None:
     loaded = PortableSettings.load()
     assert loaded.alignment_mode == "content_aware"
     assert loaded.in_place is True
+    assert loaded.create_backup is False
     assert loaded.last_manifest_dir == "C:/manifests"
     assert loaded.default_batch_mapping_mode == "auto_match"
     assert loaded.queue_splitter_sizes == [240, 520]
@@ -151,3 +153,42 @@ def test_cli_batch_folder_recursive_offset_and_report_json(
     data = json.loads(report_json.read_text(encoding="utf-8"))
     assert len(data) == 1
     assert data[0]["ok"] is True
+
+
+def test_cli_overwrite_no_backup_leaves_no_extra_files(
+    sample_book_pair: tuple[Path, Path], tmp_path: Path
+) -> None:
+    src, tgt_orig = sample_book_pair
+    tgt = tmp_path / "TargetDirect.pdf"
+    tgt.write_bytes(tgt_orig.read_bytes())
+
+    res = runner.invoke(
+        app,
+        ["transfer", str(src), str(tgt), "--overwrite", "--no-backup", "--offset", "1"],
+    )
+    assert res.exit_code == 0
+    assert tgt.is_file()
+    assert not Path(f"{tgt}.bak").exists()
+    assert not (tmp_path / "TargetDirect_cloned.pdf").exists()
+    with pikepdf.open(tgt) as pdf:
+        with pdf.open_outline() as outline:
+            assert len(outline.root) == 2
+
+    # Batch overwrite with --no-backup
+    tgt_batch = tmp_path / "TargetBatch.pdf"
+    tgt_batch.write_bytes(tgt_orig.read_bytes())
+    manifest = tmp_path / "overwrite_manifest.json"
+    manifest.write_text(
+        json.dumps([{"source": str(src), "target": str(tgt_batch)}]),
+        encoding="utf-8",
+    )
+    res_batch = runner.invoke(
+        app,
+        ["batch", "--manifest", str(manifest), "--overwrite", "--no-backup", "--offset", "1"],
+    )
+    assert res_batch.exit_code == 0
+    assert not Path(f"{tgt_batch}.bak").exists()
+    assert not (tmp_path / "TargetBatch_cloned.pdf").exists()
+    with pikepdf.open(tgt_batch) as pdf:
+        with pdf.open_outline() as outline:
+            assert len(outline.root) == 2

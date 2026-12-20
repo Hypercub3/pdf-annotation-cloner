@@ -614,6 +614,7 @@ class TransferOptions:
     alignment_mode: AlignmentMode = AlignmentMode.PAGE_BOX
     unmapped_policy: UnmappedPolicy = UnmappedPolicy.PRESERVE_UNLINKED
     in_place: bool = False
+    create_backup: bool = True
     dry_run: bool = False
     dedupe_iou_threshold: float = 0.85
 
@@ -713,6 +714,7 @@ class BatchJob:
     source_password: str = ""
     target_password: str = ""
     in_place_override: bool | None = None
+    create_backup_override: bool | None = None
     pair_match_kind: PairMatchKind = PairMatchKind.MANUAL
     pair_confidence: float = 1.0
     pair_pinned: bool = False
@@ -780,6 +782,8 @@ class BatchJob:
             data["map_file"] = str(self.map_file)
         if self.in_place_override is not None:
             data["in_place"] = self.in_place_override
+        if self.create_backup_override is not None:
+            data["create_backup"] = self.create_backup_override
         if self.pair_pinned:
             data["pair_pinned"] = True
         if self.pair_match_kind != PairMatchKind.MANUAL:
@@ -806,6 +810,7 @@ class BatchJob:
         except ValueError:
             match_kind = PairMatchKind.MANUAL
         in_place_val = data.get("in_place")
+        create_backup_val = data.get("create_backup")
         return cls(
             source_path=Path(raw_src) if raw_src else None,
             target_path=Path(raw_tgt) if raw_tgt else None,
@@ -816,6 +821,9 @@ class BatchJob:
             ranges=str(data.get("ranges", "")),
             map_file=Path(raw_map) if raw_map else None,
             in_place_override=bool(in_place_val) if in_place_val is not None else None,
+            create_backup_override=(
+                bool(create_backup_val) if create_backup_val is not None else None
+            ),
             pair_match_kind=match_kind,
             pair_confidence=float(data.get("pair_confidence", 1.0)),
             pair_pinned=bool(data.get("pair_pinned", False)),

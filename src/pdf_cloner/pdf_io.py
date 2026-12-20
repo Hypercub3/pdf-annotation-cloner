@@ -81,6 +81,7 @@ def safe_save_pdf(
     output_path: Path | str | None = None,
     *,
     in_place: bool = False,
+    create_backup: bool = True,
 ) -> tuple[Path, Path | None]:
     """Save ``pdf`` safely without corrupting the target file.
 
@@ -88,11 +89,14 @@ def safe_save_pdf(
     """
     target = Path(target_path).resolve()
     dest = Path(output_path).resolve() if output_path is not None else default_output_path(target)
+    same_file = os.path.normcase(str(dest)) == os.path.normcase(str(target))
 
-    if in_place or dest == target:
+    if in_place or same_file:
         dest = target
-        backup_path = _next_backup_path(target)
-        shutil.copy2(target, backup_path)
+        backup_path: Path | None = None
+        if create_backup:
+            backup_path = _next_backup_path(target)
+            shutil.copy2(target, backup_path)
 
         dest.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(

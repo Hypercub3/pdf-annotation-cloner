@@ -535,3 +535,95 @@ def test_gui_window_and_splitter_shrink_freely(monkeypatch, tmp_path: Path) -> N
 
     assert left_wide - left_narrow >= 250
     win.close()
+
+
+def test_gui_overwrite_target_with_and_without_backup(
+    monkeypatch, sample_book_pair: tuple[Path, Path], tmp_path: Path
+) -> None:
+    import pikepdf
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("PDF_CLONER_HOME", str(tmp_path / "home"))
+
+    app = QApplication.instance() or QApplication([])
+    src, tgt_orig = sample_book_pair
+
+    tgt_nobak = tmp_path / "DirectNoBak.pdf"
+    tgt_nobak.write_bytes(tgt_orig.read_bytes())
+    tgt_bak = tmp_path / "DirectWithBak.pdf"
+    tgt_bak.write_bytes(tgt_orig.read_bytes())
+
+    win = MainWindow()
+    win.load_source(src)
+    win.load_target(tgt_nobak)
+
+    for _ in range(100):
+        app.processEvents()
+        if win.source_info is not None and win.target_info is not None:
+            break
+        time.sleep(0.02)
+
+    # Default state: overwrite off, backup checkbox disabled
+    assert win.chk_in_place.isChecked() is False
+    assert win.chk_backup.isChecked() is True
+    assert win.chk_backup.isEnabled() is False
+    assert win.out_edit.isEnabled() is True
+    assert win.btn_out.isEnabled() is True
+
+    # Enable overwrite + disable .bak backup
+    win.chk_in_place.setChecked(True)
+    assert win.chk_backup.isEnabled() is True
+    assert win.out_edit.isEnabled() is False
+    assert win.btn_out.isEnabled() is False
+    assert "DirectNoBak.pdf" in win.out_edit.placeholderText()
+    assert win.queue_table.item(0, 5).text() == "<overwrite target (.bak)>"
+
+    win.chk_backup.setChecked(False)
+    assert "no backup file" in win.out_edit.placeholderText()
+    assert win.queue_table.item(0, 5).text() == "<overwrite target>"
+    assert "Overwrite target (no backup)" in win.settings_section.summary_label.text()
+
+    win._run_transfer(dry_run=False)
+    for _ in range(200):
+        app.processEvents()
+        if win._active_batch_worker is None:
+            break
+        time.sleep(0.02)
+
+    assert win.jobs[0].status == BatchJobStatus.DONE
+    assert not Path(f"{tgt_nobak}.bak").exists()
+    assert not (tmp_path / "DirectNoBak_cloned.pdf").exists()
+    with pikepdf.open(tgt_nobak) as pdf:
+        with pdf.open_outline() as outline:
+            assert len(outline.root) == 2
+
+    # Second run with .bak backup enabled
+    win.chk_backup.setChecked(True)
+    win.load_target(tgt_bak)
+    for _ in range(100):
+        app.processEvents()
+        if win.target_info is not None:
+            break
+        time.sleep(0.02)
+
+    win._run_transfer(dry_run=False)
+    for _ in range(200):
+        app.processEvents()
+        if win._active_batch_worker is None:
+            break
+        time.sleep(0.02)
+
+    assert win.jobs[0].status == BatchJobStatus.DONE
+    assert Path(f"{tgt_bak}.bak").is_file()
+    assert not (tmp_path / "DirectWithBak_cloned.pdf").exists()
+
+    # Settings persistence check
+    win.chk_backup.setChecked(False)
+    win.close()
+
+    win2 = MainWindow()
+    assert win2.chk_in_place.isChecked() is True
+    assert win2.chk_backup.isChecked() is False
+    assert win2.chk_backup.isEnabled() is True
+    app.processEvents()
+    win2.close()

@@ -630,16 +630,32 @@ class MainWindow(QMainWindow):
         self.out_edit.setMinimumWidth(60)
         self.out_edit.setPlaceholderText("Output PDF (defaults to <target>_cloned.pdf)")
         self.out_edit.editingFinished.connect(self._on_output_edit_finished)
-        btn_out = QPushButton("Browse...")
-        btn_out.setToolTip("Browse Output PDF...")
-        btn_out.clicked.connect(self._browse_output)
-        self.chk_in_place = QCheckBox("In-Place (.bak)")
-        self.chk_in_place.setToolTip("Modify target PDF in-place after creating an automatic .bak backup.")
-        self.chk_in_place.toggled.connect(self._on_in_place_toggled)
+        self.btn_out = QPushButton("Browse...")
+        self.btn_out.setToolTip("Browse Output PDF...")
+        self.btn_out.clicked.connect(self._browse_output)
         out_row.addWidget(self.out_edit, 1)
-        out_row.addWidget(btn_out)
-        out_row.addWidget(self.chk_in_place)
+        out_row.addWidget(self.btn_out)
         files_form.addRow("Output:", out_row)
+
+        overwrite_bar = FlowBar(margin=0, h_spacing=10, v_spacing=2)
+        self.chk_in_place = QCheckBox("Overwrite target PDF")
+        self.chk_in_place.setToolTip(
+            "Overwrite the target (destination) PDF directly instead of creating a new "
+            "<target>_cloned.pdf file (applies to all queued jobs)."
+        )
+        self.chk_in_place.toggled.connect(self._on_in_place_toggled)
+        overwrite_bar.addWidget(self.chk_in_place)
+
+        self.chk_backup = QCheckBox("Create .bak backup")
+        self.chk_backup.setChecked(True)
+        self.chk_backup.setEnabled(False)
+        self.chk_backup.setToolTip(
+            "Save a copy of the original target PDF as <target>.pdf.bak before overwriting. "
+            "Uncheck to overwrite directly without creating an extra file."
+        )
+        self.chk_backup.toggled.connect(self._on_backup_toggled)
+        overwrite_bar.addWidget(self.chk_backup)
+        files_form.addRow("", overwrite_bar)
 
         layout.addWidget(pair_group)
 
@@ -846,7 +862,14 @@ class MainWindow(QMainWindow):
         ]
         cats_txt = ", ".join(enabled_parts) if enabled_parts else "No categories enabled"
         align_txt = self.align_combo.currentText().split(" (")[0]
-        self.settings_section.set_summary(f"{cats_txt}  |  {align_txt}")
+        summary = f"{cats_txt}  |  {align_txt}"
+        if self.chk_in_place.isChecked():
+            summary += (
+                "  |  Overwrite target (.bak)"
+                if self.chk_backup.isChecked()
+                else "  |  Overwrite target (no backup)"
+            )
+        self.settings_section.set_summary(summary)
 
     # ------------------------------------------------------------------
     # Settings Persistence
@@ -874,7 +897,9 @@ class MainWindow(QMainWindow):
         uidx = self.unmapped_combo.findData(self.settings.unmapped_policy)
         if uidx >= 0:
             self.unmapped_combo.setCurrentIndex(uidx)
+        self.chk_backup.setChecked(self.settings.create_backup)
         self.chk_in_place.setChecked(self.settings.in_place)
+        self._sync_output_controls()
         self.chk_recursive_drop.setChecked(self.settings.include_subfolders_on_drop)
         self.settings_section.set_collapsed(self.settings.settings_collapsed)
 
@@ -904,6 +929,7 @@ class MainWindow(QMainWindow):
         self.settings.alignment_mode = str(self.align_combo.currentData())
         self.settings.unmapped_policy = str(self.unmapped_combo.currentData())
         self.settings.in_place = self.chk_in_place.isChecked()
+        self.settings.create_backup = self.chk_backup.isChecked()
         self.settings.include_subfolders_on_drop = self.chk_recursive_drop.isChecked()
         self.settings.settings_collapsed = self.settings_section.is_collapsed()
         self.settings.window_geometry_b64 = base64.b64encode(
@@ -1921,9 +1947,18 @@ class MainWindow(QMainWindow):
 
         map_item = QTableWidgetItem(job.mapping_summary())
 
-        if self.chk_in_place.isChecked() and job.in_place_override is not False:
-            out_text = "<in-place (.bak)>"
-            out_tip = str(job.target_path) if job.target_path else ""
+        eff_in_place = self._effective_job_in_place(job)
+        eff_backup = self._effective_job_backup(job)
+        if eff_in_place:
+            out_text = "<overwrite target (.bak)>" if eff_backup else "<overwrite target>"
+            if job.target_path:
+                out_tip = (
+                    f"{job.target_path} (creates .bak backup)"
+                    if eff_backup
+                    else f"{job.target_path} (direct overwrite, no backup)"
+                )
+            else:
+                out_tip = ""
         elif job.output_path is not None:
             out_text = job.output_path.name
             out_tip = str(job.output_path)
@@ -1999,13 +2034,11 @@ class MainWindow(QMainWindow):
             self.target_password = ""
             self.src_edit.blockSignals(True)
             self.tgt_edit.blockSignals(True)
-            self.out_edit.blockSignals(True)
             self.src_edit.clear()
             self.tgt_edit.clear()
-            self.out_edit.clear()
             self.src_edit.blockSignals(False)
             self.tgt_edit.blockSignals(False)
-            self.out_edit.blockSignals(False)
+            self._sync_output_controls()
             for cat, chk in self.cat_checks.items():
                 chk.setText(_CATEGORY_LABELS[cat])
             self._clear_report_view()
@@ -2026,18 +2059,11 @@ class MainWindow(QMainWindow):
 
         self.src_edit.blockSignals(True)
         self.tgt_edit.blockSignals(True)
-        self.out_edit.blockSignals(True)
         self.src_edit.setText(str(job.source_path) if job.source_path else "")
         self.tgt_edit.setText(str(job.target_path) if job.target_path else "")
-        if job.output_path is not None:
-            self.out_edit.setText(str(job.output_path))
-        elif job.target_path is not None and not self.chk_in_place.isChecked():
-            self.out_edit.setText(str(default_output_path(job.target_path)))
-        else:
-            self.out_edit.clear()
         self.src_edit.blockSignals(False)
         self.tgt_edit.blockSignals(False)
-        self.out_edit.blockSignals(False)
+        self._sync_output_controls()
 
         self.offset_spin.setValue(job.offset)
         self.ranges_edit.setText(job.ranges)
@@ -2176,12 +2202,11 @@ class MainWindow(QMainWindow):
         for job in self.jobs:
             if job.target_path is not None:
                 job.output_path = out_dir / f"{job.target_path.stem}_cloned.pdf"
-        self._refresh_queue_table()
-        cur = self._current_job()
-        if cur is not None and cur.output_path is not None:
-            self.out_edit.blockSignals(True)
-            self.out_edit.setText(str(cur.output_path))
-            self.out_edit.blockSignals(False)
+        if self.chk_in_place.isChecked():
+            self.chk_in_place.setChecked(False)
+        else:
+            self._refresh_queue_table()
+            self._sync_output_controls()
 
     def _apply_mapping_to_all(self) -> None:
         cur = self._current_job()
@@ -2366,10 +2391,53 @@ class MainWindow(QMainWindow):
             self._on_output_edit_finished()
             self.settings.last_output_dir = str(Path(fn).parent)
 
-    def _on_in_place_toggled(self, checked: bool) -> None:
-        self.out_edit.setEnabled(not checked)
-        if not checked and self.target_path and not self.out_edit.text().strip():
-            self.out_edit.setText(str(default_output_path(self.target_path)))
+    def _effective_job_in_place(self, job: BatchJob | None) -> bool:
+        if job is not None and job.in_place_override is not None:
+            return job.in_place_override
+        return self.chk_in_place.isChecked()
+
+    def _effective_job_backup(self, job: BatchJob | None) -> bool:
+        if job is not None and job.create_backup_override is not None:
+            return job.create_backup_override
+        return self.chk_backup.isChecked()
+
+    def _sync_output_controls(self) -> None:
+        self.chk_backup.setEnabled(self.chk_in_place.isChecked())
+        cur = self._current_job()
+        eff_in_place = self._effective_job_in_place(cur)
+        eff_backup = self._effective_job_backup(cur)
+        self.out_edit.setEnabled(not eff_in_place)
+        self.btn_out.setEnabled(not eff_in_place)
+
+        self.out_edit.blockSignals(True)
+        if eff_in_place:
+            self.out_edit.clear()
+            suffix = "creates .bak backup" if eff_backup else "no backup file"
+            tgt = cur.target_path if cur is not None else self.target_path
+            if tgt is not None:
+                self.out_edit.setPlaceholderText(f"Overwrites {tgt.name} ({suffix})")
+            else:
+                self.out_edit.setPlaceholderText(f"Overwrites target PDF ({suffix})")
+        else:
+            self.out_edit.setPlaceholderText("Output PDF (defaults to <target>_cloned.pdf)")
+            if cur is not None and cur.output_path is not None:
+                self.out_edit.setText(str(cur.output_path))
+            else:
+                tgt = cur.target_path if cur is not None else self.target_path
+                if tgt is not None:
+                    self.out_edit.setText(str(default_output_path(tgt)))
+                else:
+                    self.out_edit.clear()
+        self.out_edit.blockSignals(False)
+
+    def _on_in_place_toggled(self, _checked: bool) -> None:
+        self._sync_output_controls()
+        self._update_settings_summary()
+        self._refresh_queue_table()
+
+    def _on_backup_toggled(self, _checked: bool) -> None:
+        self._sync_output_controls()
+        self._update_settings_summary()
         self._refresh_queue_table()
 
     def _on_output_edit_finished(self) -> None:
@@ -2448,6 +2516,7 @@ class MainWindow(QMainWindow):
             self._refresh_all_file_views()
         if clear_text:
             self.tgt_edit.clear()
+        self._sync_output_controls()
         self.preview_widget.set_target(None, "", [])
         if self._source_page_count() > 0:
             self._rebuild_default_mapping()
@@ -2594,8 +2663,7 @@ class MainWindow(QMainWindow):
         self.tgt_edit.blockSignals(True)
         self.tgt_edit.setText(str(path))
         self.tgt_edit.blockSignals(False)
-        if not self.chk_in_place.isChecked() and job.output_path is None:
-            self.out_edit.setText(str(default_output_path(path)))
+        self._sync_output_controls()
         self.settings.last_target_dir = str(path.parent)
         self.settings.record_recent("target", str(path))
         self._refresh_all_file_views()
@@ -3091,6 +3159,7 @@ class MainWindow(QMainWindow):
             alignment_mode=self._current_alignment_mode(),
             unmapped_policy=UnmappedPolicy(str(self.unmapped_combo.currentData())),
             in_place=self.chk_in_place.isChecked(),
+            create_backup=self.chk_backup.isChecked(),
             dry_run=dry_run,
         )
 

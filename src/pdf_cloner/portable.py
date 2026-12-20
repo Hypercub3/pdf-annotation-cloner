@@ -62,6 +62,7 @@ class PortableSettings:
         }
     )
     in_place: bool = False
+    create_backup: bool = True
     window_geometry_b64: str = ""
     splitter_sizes: list[int] = field(default_factory=lambda: [340, 860])
     queue_splitter_sizes: list[int] = field(default_factory=lambda: [210, 560])
@@ -101,6 +102,7 @@ class PortableSettings:
             "alignment_mode",
             "unmapped_policy",
             "in_place",
+            "create_backup",
             "window_geometry_b64",
             "include_subfolders_on_drop",
             "settings_collapsed",

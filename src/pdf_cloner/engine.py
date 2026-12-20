@@ -300,9 +300,9 @@ class TransferEngine:
             apply_metadata(tgt_pdf, metadata, page_map, tcache, opts, report)
 
             final_out = (
-                Path(output_path)
-                if output_path is not None
-                else (tgt_p if opts.in_place else default_output_path(tgt_p))
+                tgt_p
+                if opts.in_place
+                else (Path(output_path) if output_path is not None else default_output_path(tgt_p))
             )
             report.output_path = final_out
 
@@ -312,6 +312,7 @@ class TransferEngine:
                     tgt_p,
                     final_out,
                     in_place=opts.in_place,
+                    create_backup=opts.create_backup,
                 )
                 report.output_path = saved_path
                 report.backup_path = backup_path
@@ -423,9 +424,9 @@ class TransferEngine:
                     donor_pdf.close()
 
             final_out = (
-                Path(output_path)
-                if output_path is not None
-                else (tgt_p if opts.in_place else default_output_path(tgt_p))
+                tgt_p
+                if opts.in_place
+                else (Path(output_path) if output_path is not None else default_output_path(tgt_p))
             )
             report.output_path = final_out
 
@@ -435,6 +436,7 @@ class TransferEngine:
                     tgt_p,
                     final_out,
                     in_place=opts.in_place,
+                    create_backup=opts.create_backup,
                 )
                 report.output_path = saved_path
                 report.backup_path = backup_path
@@ -459,10 +461,18 @@ class TransferEngine:
             raise FileNotFoundError(f"Target file not found: {tgt}")
 
         base_opts = options or TransferOptions()
-        eff_opts = (
-            replace(base_opts, in_place=job.in_place_override)
-            if job.in_place_override is not None
-            else replace(base_opts)
+        eff_opts = replace(
+            base_opts,
+            in_place=(
+                job.in_place_override
+                if job.in_place_override is not None
+                else base_opts.in_place
+            ),
+            create_backup=(
+                job.create_backup_override
+                if job.create_backup_override is not None
+                else base_opts.create_backup
+            ),
         )
 
         mapping: PageMapping | None = job.mapping

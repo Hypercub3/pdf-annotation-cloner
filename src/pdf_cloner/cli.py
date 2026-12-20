@@ -205,7 +205,17 @@ def transfer(
     source: Path = typer.Argument(..., exists=True, help="Source PDF with customizations"),
     target: Path = typer.Argument(..., exists=True, help="Target PDF to receive customizations"),
     output: Optional[Path] = typer.Option(None, "--output", "-o", help="Output PDF path"),
-    in_place: bool = typer.Option(False, "--in-place", help="Overwrite target (creates .bak)"),
+    in_place: bool = typer.Option(
+        False,
+        "--in-place",
+        "--overwrite",
+        help="Overwrite target PDF instead of creating a new file",
+    ),
+    backup: bool = typer.Option(
+        True,
+        "--backup/--no-backup",
+        help="Create a .bak backup when overwriting the target PDF",
+    ),
     categories: Optional[str] = typer.Option(
         None,
         "--categories",
@@ -233,6 +243,7 @@ def transfer(
         alignment_mode=align,
         unmapped_policy=unmapped,
         in_place=in_place,
+        create_backup=backup,
         dry_run=dry_run,
     )
     mapping = _resolve_mapping_for_pdfs(
@@ -277,7 +288,17 @@ def import_cmd(
     bundle: Path = typer.Argument(..., exists=True, help="Bundle (.pdfclone.zip, .pdfclone.json, .xfdf)"),
     target: Path = typer.Argument(..., exists=True, help="Target PDF"),
     output: Optional[Path] = typer.Option(None, "--output", "-o"),
-    in_place: bool = typer.Option(False, "--in-place"),
+    in_place: bool = typer.Option(
+        False,
+        "--in-place",
+        "--overwrite",
+        help="Overwrite target PDF instead of creating a new file",
+    ),
+    backup: bool = typer.Option(
+        True,
+        "--backup/--no-backup",
+        help="Create a .bak backup when overwriting the target PDF",
+    ),
     categories: Optional[str] = typer.Option(None, "--categories", "-c"),
     merge: Optional[list[str]] = typer.Option(None, "--merge", "-m"),
     offset: Optional[int] = typer.Option(None, "--offset"),
@@ -296,6 +317,7 @@ def import_cmd(
         alignment_mode=align,
         unmapped_policy=unmapped,
         in_place=in_place,
+        create_backup=backup,
         dry_run=dry_run,
     )
     mapping: PageMapping | None = None
@@ -348,7 +370,17 @@ def batch(
     ),
     align: AlignmentMode = typer.Option(AlignmentMode.PAGE_BOX, "--align"),
     unmapped: UnmappedPolicy = typer.Option(UnmappedPolicy.PRESERVE_UNLINKED, "--unmapped"),
-    in_place: bool = typer.Option(False, "--in-place", help="Overwrite targets (creates .bak)"),
+    in_place: bool = typer.Option(
+        False,
+        "--in-place",
+        "--overwrite",
+        help="Overwrite target PDFs instead of creating new files",
+    ),
+    backup: bool = typer.Option(
+        True,
+        "--backup/--no-backup",
+        help="Create .bak backups when overwriting target PDFs",
+    ),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview changes without writing"),
     report_json: Optional[Path] = typer.Option(
         None, "--report-json", help="Write batch summary JSON report to this path"
@@ -400,6 +432,7 @@ def batch(
         alignment_mode=align,
         unmapped_policy=unmapped,
         in_place=in_place,
+        create_backup=backup,
         dry_run=dry_run,
     )
     engine = TransferEngine()

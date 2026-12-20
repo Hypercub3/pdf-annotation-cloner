@@ -28,14 +28,14 @@ A **portable Windows GUI & CLI utility** for transferring book customizations â€
   - Responsive layout with wrapping toolbars, collapsible **Transfer Settings** bar, interactive column headers with double-click fit-to-content, persisted pane/column widths in `config/settings.json`, and Windows `>260`-character long-path drag-and-drop support.
 - **Fully Portable**:
   - Settings are stored in `./config/settings.json` next to the executable (never writes to `%APPDATA%` or the Windows Registry).
-  - Safe output by default (`<target>_cloned.pdf`); explicit `--in-place` creates an automatic `.bak` backup.
+  - Safe output by default (`<target>_cloned.pdf`); optional **Overwrite target PDF** mode (GUI checkbox or CLI `--overwrite` / `--in-place`) with toggleable `.bak` backup (`Create .bak backup` in GUI, `--backup` / `--no-backup` in CLI).
 
 ---
 
 ## Quick Start
 
 ### Portable Windows Release (`.zip`)
-1. Download and extract [`PDFAnnotationCloner-v1.2.0-win64-portable.zip`](https://github.com/Hypercub3/pdf-annotation-cloner/releases/latest).
+1. Download and extract [`PDFAnnotationCloner-v1.2.1-win64-portable.zip`](https://github.com/Hypercub3/pdf-annotation-cloner/releases/latest).
 2. Double-click `PDFAnnotationCloner.exe` for the desktop GUI, or run `pdf-cloner.exe --help` from a terminal.
 
 ### Running from Python Source
@@ -64,8 +64,8 @@ pdf-cloner import book.pdfclone.zip target.pdf --offset 2
 # Batch transfer a folder of matching filenames (recursive, with JSON summary report)
 pdf-cloner batch --source-dir .\annotated --target-dir .\clean --output-dir .\out --recursive --auto-match --report-json batch_report.json
 
-# Batch transfer using a manifest file and global offset
-pdf-cloner batch --manifest batch_manifest.json --offset 2 --in-place
+# Batch transfer using a manifest file and global offset (overwrite targets directly without .bak backups)
+pdf-cloner batch --manifest batch_manifest.json --offset 2 --overwrite --no-backup
 ```
 
 ## Running Tests
@@ -79,4 +79,4 @@ python -m pytest
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/build_release.ps1
 ```
-Output is written to `dist/PDFAnnotationCloner-v1.2.0-win64-portable.zip`.
+Output is written to `dist/PDFAnnotationCloner-v1.2.1-win64-portable.zip`.

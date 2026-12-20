@@ -62,7 +62,7 @@ class FolderPairDialog(QDialog):
         form.addRow("Target Folder:", tgt_row)
 
         self.out_dir_edit = QLineEdit(output_dir)
-        self.out_dir_edit.setPlaceholderText("Leave blank for <target>_cloned.pdf or In-Place")
+        self.out_dir_edit.setPlaceholderText("Leave blank for <target>_cloned.pdf or Overwrite Target")
         self.out_dir_edit.textChanged.connect(self._update_preview)
         btn_out = QPushButton("Browse...")
         btn_out.clicked.connect(lambda: self._browse_dir(self.out_dir_edit, "Select Output Folder"))
