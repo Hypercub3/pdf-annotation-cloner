@@ -1050,6 +1050,153 @@ def build_auto_paired_slots(
     return aligned_src, aligned_tgt, paired_jobs
 
 
+@dataclass
+class FolderPairScan:
+    """Full scan result for pairing files between a Source folder and a Target folder."""
+
+    source_files: list[Path]
+    target_files: list[Path]
+    paired_jobs: list[BatchJob]
+    unpaired_sources: list[Path]
+    unpaired_targets: list[Path]
+
+
+def scan_folder_pair(
+    source_dir: Path | str,
+    target_dir: Path | str,
+    output_dir: Path | str | None = None,
+    *,
+    recursive: bool = False,
+    include_bundles: bool = True,
+    mapping_mode: BatchMappingMode = BatchMappingMode.IDENTITY,
+    offset: int = 0,
+    ranges: str = "",
+    fuzzy_threshold: float = 0.72,
+) -> FolderPairScan:
+    """Scan ``source_dir`` and ``target_dir`` for all supported files and auto-pair them.
+
+    Pairing runs in two passes:
+      1. Exact relative-path stem matches (preferring PDFs over bundles, preserving
+         deterministic subfolder matching when ``recursive=True``).
+      2. Multi-tier ``auto_pair_files`` (Exact stem -> Normalized stem -> Fuzzy
+         similarity) on all remaining files.
+
+    Unmatched source files and target PDFs are preserved in ``unpaired_sources`` and
+    ``unpaired_targets`` so GUI callers can display every file in both folders.
+    """
+    src_root = Path(source_dir)
+    tgt_root = Path(target_dir)
+    out_root = Path(output_dir) if output_dir is not None else None
+    if not src_root.is_dir() or not tgt_root.is_dir():
+        return FolderPairScan([], [], [], [], [])
+
+    def _is_valid_source(path: Path) -> bool:
+        if path.suffix.lower() == ".pdf":
+            return True
+        return include_bundles and is_supported_source_file(path)
+
+    tgt_iter = tgt_root.rglob("*") if recursive else tgt_root.iterdir()
+    target_files = sorted(
+        (p for p in tgt_iter if p.is_file() and is_supported_target_file(p)),
+        key=lambda p: p.relative_to(tgt_root).as_posix().lower(),
+    )
+    src_iter = src_root.rglob("*") if recursive else src_root.iterdir()
+    source_files = sorted(
+        (p for p in src_iter if p.is_file() and _is_valid_source(p)),
+        key=lambda p: p.relative_to(src_root).as_posix().lower(),
+    )
+
+    tgt_rel_by_key: dict[str, Path] = {}
+    targets_by_rel_key: dict[str, tuple[Path, Path]] = {}
+    for p in target_files:
+        rel = p.relative_to(tgt_root)
+        tgt_rel_by_key[norm_path_key(p)] = rel
+        rel_key = rel.with_suffix("").as_posix().lower()
+        targets_by_rel_key.setdefault(rel_key, (p, rel))
+
+    pdf_sources: dict[str, Path] = {}
+    bundle_sources: dict[str, Path] = {}
+    for p in source_files:
+        rel = p.relative_to(src_root)
+        rel_key = _source_key_for_path(rel)
+        if rel_key is None or rel_key not in targets_by_rel_key:
+            continue
+        if p.suffix.lower() == ".pdf":
+            pdf_sources.setdefault(rel_key, p)
+        elif include_bundles:
+            bundle_sources.setdefault(rel_key, p)
+
+    def _out_path_for_target(tgt_file: Path) -> Path | None:
+        if out_root is None:
+            return None
+        tgt_rel = tgt_rel_by_key[norm_path_key(tgt_file)]
+        return out_root / tgt_rel.parent / f"{tgt_file.stem}_cloned.pdf"
+
+    # Pass 1: Exact relative-path stem matches
+    used_src: set[str] = set()
+    used_tgt: set[str] = set()
+    exact_rel_jobs: list[BatchJob] = []
+    for rel_key in sorted(
+        targets_by_rel_key.keys(),
+        key=lambda k: targets_by_rel_key[k][1].as_posix().lower(),
+    ):
+        src_file = pdf_sources.get(rel_key) or bundle_sources.get(rel_key)
+        if src_file is None:
+            continue
+        tgt_file, _tgt_rel = targets_by_rel_key[rel_key]
+        sk = norm_path_key(src_file)
+        tk = norm_path_key(tgt_file)
+        if sk in used_src or tk in used_tgt:
+            continue
+        used_src.add(sk)
+        used_tgt.add(tk)
+        exact_rel_jobs.append(
+            BatchJob(
+                source_path=src_file,
+                target_path=tgt_file,
+                output_path=_out_path_for_target(tgt_file),
+                mapping_mode=mapping_mode,
+                offset=offset,
+                ranges=ranges,
+                pair_match_kind=PairMatchKind.EXACT,
+                pair_confidence=1.0,
+            )
+        )
+
+    # Pass 2: Multi-tier auto-pairing on remaining files
+    rem_sources = [p for p in source_files if norm_path_key(p) not in used_src]
+    rem_targets = [p for p in target_files if norm_path_key(p) not in used_tgt]
+    extra_jobs = auto_pair_files(
+        rem_sources,
+        rem_targets,
+        fuzzy_threshold=fuzzy_threshold,
+        default_mapping_mode=mapping_mode,
+        default_offset=offset,
+        default_ranges=ranges,
+    )
+    for job in extra_jobs:
+        if job.target_path is not None:
+            job.output_path = _out_path_for_target(job.target_path)
+
+    paired_jobs = exact_rel_jobs + extra_jobs
+    paired_src_keys = {
+        norm_path_key(j.source_path) for j in paired_jobs if j.source_path is not None
+    }
+    paired_tgt_keys = {
+        norm_path_key(j.target_path) for j in paired_jobs if j.target_path is not None
+    }
+    unpaired_sources = [p for p in source_files if norm_path_key(p) not in paired_src_keys]
+    unpaired_targets = [p for p in target_files if norm_path_key(p) not in paired_tgt_keys]
+
+    return FolderPairScan(
+        source_files=source_files,
+        target_files=target_files,
+        paired_jobs=paired_jobs,
+        unpaired_sources=unpaired_sources,
+        unpaired_targets=unpaired_targets,
+    )
+
+
 def discover_folder_pairs(
     source_dir: Path | str,
     target_dir: Path | str,
@@ -1060,64 +1207,20 @@ def discover_folder_pairs(
     mapping_mode: BatchMappingMode = BatchMappingMode.IDENTITY,
     offset: int = 0,
     ranges: str = "",
+    fuzzy_threshold: float = 0.72,
 ) -> list[BatchJob]:
     """Pair source PDFs/bundles in ``source_dir`` with target PDFs in ``target_dir``."""
-    src_root = Path(source_dir)
-    tgt_root = Path(target_dir)
-    out_root = Path(output_dir) if output_dir is not None else None
-    if not src_root.is_dir() or not tgt_root.is_dir():
-        return []
-
-    tgt_iter = tgt_root.rglob("*") if recursive else tgt_root.iterdir()
-    targets_by_key: dict[str, tuple[Path, Path]] = {}
-    for p in tgt_iter:
-        if p.is_file() and p.suffix.lower() == ".pdf":
-            rel = p.relative_to(tgt_root)
-            key = rel.with_suffix("").as_posix().lower()
-            targets_by_key.setdefault(key, (p, rel))
-
-    src_iter = src_root.rglob("*") if recursive else src_root.iterdir()
-    pdf_sources: dict[str, Path] = {}
-    bundle_sources: dict[str, Path] = {}
-    for p in src_iter:
-        if not p.is_file():
-            continue
-        rel = p.relative_to(src_root)
-        key = _source_key_for_path(rel)
-        if key is None or key not in targets_by_key:
-            continue
-        if p.suffix.lower() == ".pdf":
-            pdf_sources.setdefault(key, p)
-        elif include_bundles:
-            bundle_sources.setdefault(key, p)
-
-    jobs: list[BatchJob] = []
-    for key in sorted(
-        targets_by_key.keys(),
-        key=lambda k: targets_by_key[k][1].as_posix().lower(),
-    ):
-        src_file = pdf_sources.get(key) or bundle_sources.get(key)
-        if src_file is None:
-            continue
-        tgt_file, tgt_rel = targets_by_key[key]
-        out_file = (
-            (out_root / tgt_rel.parent / f"{tgt_file.stem}_cloned.pdf")
-            if out_root is not None
-            else None
-        )
-        jobs.append(
-            BatchJob(
-                source_path=src_file,
-                target_path=tgt_file,
-                output_path=out_file,
-                mapping_mode=mapping_mode,
-                offset=offset,
-                ranges=ranges,
-                pair_match_kind=PairMatchKind.EXACT,
-                pair_confidence=1.0,
-            )
-        )
-    return jobs
+    return scan_folder_pair(
+        source_dir,
+        target_dir,
+        output_dir,
+        recursive=recursive,
+        include_bundles=include_bundles,
+        mapping_mode=mapping_mode,
+        offset=offset,
+        ranges=ranges,
+        fuzzy_threshold=fuzzy_threshold,
+    ).paired_jobs
 
 
 def load_manifest(path: Path | str) -> list[BatchJob]:

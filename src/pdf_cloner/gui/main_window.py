@@ -44,6 +44,7 @@ from pdf_cloner import __version__
 from pdf_cloner.appliers import preview_remapped_page_labels
 from pdf_cloner.bundle import ExtractedBundle
 from pdf_cloner.engine import (
+    FolderPairScan,
     PdfInspection,
     build_auto_paired_slots,
     classify_file_pair,
@@ -142,6 +143,39 @@ _MATCH_KIND_COLORS = {
     PairMatchKind.UNPAIRED: QColor(130, 130, 130),
 }
 
+_TABLE_SELECTION_STYLESHEET = """
+QTableView, QTreeView {
+    outline: 0;
+    selection-background-color: #1f6feb;
+    selection-color: #ffffff;
+}
+QTableView::item:selected,
+QTreeView::item:selected {
+    background-color: #1f6feb;
+    color: #ffffff;
+}
+QTableView::item:selected:!active,
+QTreeView::item:selected:!active {
+    background-color: #1c56a8;
+    color: #ffffff;
+}
+QTableView::item:selected:hover,
+QTreeView::item:selected:hover {
+    background-color: #2c7df7;
+    color: #ffffff;
+}
+QTableView::item:hover:!selected,
+QTreeView::item:hover:!selected {
+    background-color: rgba(31, 111, 235, 38);
+}
+QTreeView::branch:selected {
+    background-color: #1f6feb;
+}
+QTreeView::branch:selected:!active {
+    background-color: #1c56a8;
+}
+"""
+
 
 class FileDropLineEdit(QLineEdit):
     """Editable QLineEdit that intercepts single or multi-file/folder drops."""
@@ -178,6 +212,7 @@ class MainWindow(QMainWindow):
             self.setWindowIcon(icon)
         self.resize(1380, 880)
         self.setAcceptDrops(True)
+        self.setStyleSheet(_TABLE_SELECTION_STYLESHEET)
 
         self.settings = PortableSettings.load()
 
@@ -221,12 +256,21 @@ class MainWindow(QMainWindow):
         self.addToolBar(toolbar)
 
         self.act_dry_run = toolbar.addAction("Dry Run")
+        self.act_dry_run.setToolTip(
+            "Preview transfer results without modifying any PDF files (runs all checked pairs in the queue)."
+        )
         self.act_dry_run.triggered.connect(lambda: self._run_transfer(dry_run=True))
 
         self.act_transfer = toolbar.addAction("Run Transfer")
+        self.act_transfer.setToolTip(
+            "Run transfer for all checked pairs in the Paired Transfer Queue (Run column)."
+        )
         self.act_transfer.triggered.connect(lambda: self._run_transfer(dry_run=False))
 
         self.act_run_selected = toolbar.addAction("Run Selected")
+        self.act_run_selected.setToolTip(
+            "Run transfer for only the highlighted row(s) in the Paired Transfer Queue (ignores Run checkboxes)."
+        )
         self.act_run_selected.triggered.connect(
             lambda: self._run_transfer(dry_run=False, selected_only=True)
         )
@@ -556,7 +600,7 @@ class MainWindow(QMainWindow):
         self.queue_table.setMinimumWidth(160)
         self.queue_table.itemChanged.connect(self._on_queue_item_changed)
         self.queue_table.currentCellChanged.connect(self._on_queue_current_cell_changed)
-        self.queue_table.itemSelectionChanged.connect(self._update_pairing_buttons)
+        self.queue_table.itemSelectionChanged.connect(self._update_run_actions)
         self.queue_table.delete_requested.connect(self._remove_selected_jobs)
         self.queue_table.customContextMenuRequested.connect(self._show_queue_context_menu)
         q_layout.addWidget(self.queue_table, 1)
@@ -853,6 +897,18 @@ class MainWindow(QMainWindow):
     def _on_transfer_setting_changed(self) -> None:
         self._update_settings_summary()
         self._refresh_outline_and_labels_preview()
+        self._mark_completed_jobs_pending()
+
+    def _mark_completed_jobs_pending(self, *, refresh: bool = True) -> None:
+        if self._active_batch_worker is not None:
+            return
+        changed = False
+        for job in self.jobs:
+            if job.status in (BatchJobStatus.DONE, BatchJobStatus.DRY_RUN_OK):
+                job.status = BatchJobStatus.PENDING
+                changed = True
+        if changed and refresh:
+            self._refresh_queue_table()
 
     def _update_settings_summary(self) -> None:
         enabled_parts = [
@@ -1794,6 +1850,19 @@ class MainWindow(QMainWindow):
             return
 
         menu = QMenu(self)
+        runnable_rows = [
+            r
+            for r in rows
+            if 0 <= r < len(self.jobs)
+            and self.jobs[r].source_path is not None
+            and self.jobs[r].target_path is not None
+        ]
+        act_run = menu.addAction(f"Run Selected ({len(runnable_rows)})")
+        act_run.setEnabled(self._active_batch_worker is None and bool(runnable_rows))
+        act_run.triggered.connect(
+            lambda: self._run_transfer(dry_run=False, selected_only=True)
+        )
+        menu.addSeparator()
         act_enable = menu.addAction(f"Enable Selected ({len(rows)})")
         act_enable.triggered.connect(lambda: self._set_jobs_enabled(rows=rows, enabled=True))
         act_disable = menu.addAction(f"Disable Selected ({len(rows)})")
@@ -1870,6 +1939,18 @@ class MainWindow(QMainWindow):
             return self.jobs[self._current_job_index]
         return None
 
+    def _selected_runnable_jobs(self) -> list[tuple[int, BatchJob]]:
+        rows = self.queue_table.selected_row_indices()
+        if not rows and 0 <= self._current_job_index < len(self.jobs):
+            rows = [self._current_job_index]
+        return [
+            (r, self.jobs[r])
+            for r in rows
+            if 0 <= r < len(self.jobs)
+            and self.jobs[r].source_path is not None
+            and self.jobs[r].target_path is not None
+        ]
+
     def _ensure_current_job(self) -> BatchJob:
         job = self._current_job()
         if job is not None:
@@ -1887,7 +1968,11 @@ class MainWindow(QMainWindow):
         for row, job in enumerate(self.jobs):
             self._populate_queue_row(row, job)
         if 0 <= self._current_job_index < len(self.jobs):
-            self.queue_table.setCurrentCell(self._current_job_index, 1)
+            self.queue_table.setCurrentCell(
+                self._current_job_index,
+                1,
+                QItemSelectionModel.SelectionFlag.NoUpdate,
+            )
         for r in prev_selected:
             if 0 <= r < len(self.jobs):
                 self.queue_table.selectionModel().select(
@@ -2010,9 +2095,11 @@ class MainWindow(QMainWindow):
         self, current_row: int, _current_col: int, prev_row: int, _prev_col: int
     ) -> None:
         if current_row != prev_row and current_row != self._current_job_index:
-            self._select_job(current_row)
+            self._select_job(current_row, sync_selection=False)
 
-    def _select_job(self, row: int, *, inspect_files: bool = True) -> None:
+    def _select_job(
+        self, row: int, *, inspect_files: bool = True, sync_selection: bool = True
+    ) -> None:
         self._source_load_seq += 1
         self._target_load_seq += 1
         self.preview_widget.close_docs()
@@ -2046,9 +2133,10 @@ class MainWindow(QMainWindow):
             return
 
         self._current_job_index = row
-        self.queue_table.blockSignals(True)
-        self.queue_table.setCurrentCell(row, 1)
-        self.queue_table.blockSignals(False)
+        if sync_selection:
+            self.queue_table.blockSignals(True)
+            self.queue_table.setCurrentCell(row, 1)
+            self.queue_table.blockSignals(False)
 
         job = self.jobs[row]
         self.source_path = job.source_path
@@ -2106,10 +2194,12 @@ class MainWindow(QMainWindow):
         )
         if dlg.exec() != FolderPairDialog.DialogCode.Accepted:
             return
-        new_jobs = dlg.discovered_jobs()
-        if not new_jobs:
+        scan = dlg.discovered_scan()
+        if not scan.source_files and not scan.target_files:
             QMessageBox.information(
-                self, "No Matching Pairs", "No matching PDF or bundle pairs were found."
+                self,
+                "No Supported Files",
+                "No supported PDF or bundle files were found in the selected folders.",
             )
             return
         if dlg.src_dir_edit.text().strip():
@@ -2120,8 +2210,94 @@ class MainWindow(QMainWindow):
             self.settings.last_output_dir = dlg.out_dir_edit.text().strip()
         self.settings.default_batch_mapping_mode = str(dlg.mode_combo.currentData())
 
-        self.add_jobs(new_jobs)
-        self.statusBar().showMessage(f"Added {len(new_jobs)} pair(s) to queue.")
+        added_src, added_tgt, added_pairs = self.add_folder_pair_scan(scan)
+        if added_src == 0 and added_tgt == 0:
+            self.statusBar().showMessage("All files from the selected folders are already loaded.")
+        else:
+            unpaired_src = max(0, added_src - added_pairs)
+            unpaired_tgt = max(0, added_tgt - added_pairs)
+            msg = (
+                f"Added {added_src} source file(s) and {added_tgt} target PDF(s) — "
+                f"{added_pairs} pair(s) aligned"
+            )
+            if unpaired_src or unpaired_tgt:
+                msg += f" ({unpaired_src} unpaired source, {unpaired_tgt} unpaired target)"
+            self.statusBar().showMessage(msg + ".")
+
+    def add_folder_pair_scan(self, scan: FolderPairScan) -> tuple[int, int, int]:
+        """Load all discovered source and target files from a folder pair scan.
+
+        Matched pairs are appended as aligned rows (preserving their output path and
+        mapping settings), followed by unpaired source files as ``(src, None)`` rows
+        and unpaired target PDFs as ``(None, tgt)`` rows. Existing paths are
+        deduplicated so files are never added twice.
+
+        Returns ``(added_sources, added_targets, added_pairs)``.
+        """
+        self._normalize_slots()
+        existing_src = {
+            norm_path_key(p) for p in self.source_slots if p is not None
+        }
+        existing_tgt = {
+            norm_path_key(p) for p in self.target_slots if p is not None
+        }
+
+        start_job_idx = len(self.jobs)
+        added_sources = 0
+        added_targets = 0
+        added_pairs = 0
+        extra_unpaired_src: list[Path] = []
+        extra_unpaired_tgt: list[Path] = []
+
+        for job in scan.paired_jobs:
+            if job.source_path is None or job.target_path is None:
+                continue
+            sk = norm_path_key(job.source_path)
+            tk = norm_path_key(job.target_path)
+            src_new = sk not in existing_src
+            tgt_new = tk not in existing_tgt
+            if src_new and tgt_new:
+                existing_src.add(sk)
+                existing_tgt.add(tk)
+                self.source_slots.append(job.source_path)
+                self.target_slots.append(job.target_path)
+                if job.pair_pinned:
+                    self._pinned_pairs.add((sk, tk))
+                self.jobs.append(job)
+                added_sources += 1
+                added_targets += 1
+                added_pairs += 1
+            elif src_new:
+                extra_unpaired_src.append(job.source_path)
+            elif tgt_new:
+                extra_unpaired_tgt.append(job.target_path)
+
+        for src_path in [*extra_unpaired_src, *scan.unpaired_sources]:
+            sk = norm_path_key(src_path)
+            if sk in existing_src:
+                continue
+            existing_src.add(sk)
+            self.source_slots.append(src_path)
+            self.target_slots.append(None)
+            added_sources += 1
+
+        for tgt_path in [*extra_unpaired_tgt, *scan.unpaired_targets]:
+            tk = norm_path_key(tgt_path)
+            if tk in existing_tgt:
+                continue
+            existing_tgt.add(tk)
+            self.source_slots.append(None)
+            self.target_slots.append(tgt_path)
+            added_targets += 1
+
+        if added_sources or added_targets or added_pairs:
+            self._refresh_all_file_views()
+            if self._current_job_index < 0 and added_pairs > 0:
+                self._select_job(start_job_idx)
+            else:
+                self._update_run_actions()
+
+        return added_sources, added_targets, added_pairs
 
     def add_jobs(self, new_jobs: list[BatchJob]) -> None:
         """Append ``new_jobs`` as aligned rows in Source/Target slots and the queue."""
@@ -2279,15 +2455,17 @@ class MainWindow(QMainWindow):
             if j.enabled and j.source_path is not None and j.target_path is not None
         )
         failed_count = sum(1 for j in self.jobs if j.status == BatchJobStatus.FAILED)
-        cur = self._current_job()
-        has_sel = cur is not None and cur.source_path is not None and cur.target_path is not None
+        selected_count = len(self._selected_runnable_jobs())
 
         self.act_dry_run.setEnabled(not busy and len(self.jobs) > 0)
         self.act_transfer.setEnabled(not busy and len(self.jobs) > 0)
         self.act_transfer.setText(
             f"Run Batch ({enabled_count})" if enabled_count > 1 else "Run Transfer"
         )
-        self.act_run_selected.setEnabled(not busy and has_sel)
+        self.act_run_selected.setEnabled(not busy and selected_count > 0)
+        self.act_run_selected.setText(
+            f"Run Selected ({selected_count})" if selected_count > 0 else "Run Selected"
+        )
         self.act_cancel.setEnabled(busy)
 
         for btn in (
@@ -2431,6 +2609,7 @@ class MainWindow(QMainWindow):
         self.out_edit.blockSignals(False)
 
     def _on_in_place_toggled(self, _checked: bool) -> None:
+        self._mark_completed_jobs_pending(refresh=False)
         self._sync_output_controls()
         self._update_settings_summary()
         self._refresh_queue_table()
@@ -3026,6 +3205,7 @@ class MainWindow(QMainWindow):
     def _on_alignment_changed(self) -> None:
         self._update_settings_summary()
         self._refresh_previews()
+        self._mark_completed_jobs_pending()
 
     def _run_align_page(self, src_idx: int, tgt_idx: int) -> None:
         if self.source_is_bundle or self.source_path is None or self.target_path is None:
@@ -3188,12 +3368,14 @@ class MainWindow(QMainWindow):
 
         indexed_jobs: list[tuple[int, BatchJob]] = []
         if selected_only:
-            if cur is None or cur.source_path is None or cur.target_path is None:
+            indexed_jobs = self._selected_runnable_jobs()
+            if not indexed_jobs:
                 QMessageBox.information(
-                    self, "Missing Files", "Please select a job with both Source and Target files."
+                    self,
+                    "Missing Files",
+                    "Please select one or more pairs with both Source and Target files.",
                 )
                 return
-            indexed_jobs = [(self._current_job_index, cur)]
         elif retry_failed_only:
             indexed_jobs = [
                 (i, j)

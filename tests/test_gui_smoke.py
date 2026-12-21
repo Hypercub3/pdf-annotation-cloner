@@ -15,7 +15,13 @@ from pdf_cloner.gui.main_window import MainWindow
 from pdf_cloner.gui.resources import load_app_icon
 from pdf_cloner.gui.widgets import FILENAME_W_MIME, SHELL_IDLIST_MIME, extract_paths_from_mime
 from pdf_cloner.matcher import build_offset_mapping
-from pdf_cloner.models import BatchJob, BatchJobStatus, BatchMappingMode, PairMatchKind
+from pdf_cloner.models import (
+    BatchJob,
+    BatchJobStatus,
+    BatchMappingMode,
+    PairMatchKind,
+    TransferCategory,
+)
 
 
 def test_gui_smoke_offscreen(
@@ -627,3 +633,288 @@ def test_gui_overwrite_target_with_and_without_backup(
     assert win2.chk_backup.isEnabled() is True
     app.processEvents()
     win2.close()
+
+
+def test_gui_run_selected_multi_row_and_stale_status_reset(
+    monkeypatch, sample_book_pair: tuple[Path, Path], tmp_path: Path
+) -> None:
+    import pikepdf
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("PDF_CLONER_HOME", str(tmp_path / "home"))
+
+    app = QApplication.instance() or QApplication([])
+    src, tgt_orig = sample_book_pair
+    orig_bytes = tgt_orig.read_bytes()
+
+    tgt1 = tmp_path / "Target1.pdf"
+    tgt2 = tmp_path / "Target2.pdf"
+    tgt3 = tmp_path / "Target3.pdf"
+    for p in (tgt1, tgt2, tgt3):
+        p.write_bytes(orig_bytes)
+
+    win = MainWindow()
+    win.chk_in_place.setChecked(True)
+    win.chk_backup.setChecked(False)
+    win.add_jobs(
+        [
+            BatchJob(source_path=src, target_path=tgt1),
+            BatchJob(source_path=src, target_path=tgt2),
+            BatchJob(source_path=src, target_path=tgt3),
+        ]
+    )
+
+    for _ in range(100):
+        app.processEvents()
+        if win.source_info is not None and win.target_info is not None:
+            break
+        time.sleep(0.02)
+
+    assert win.act_transfer.text() == "Run Batch (3)"
+    assert win.act_run_selected.text() == "Run Selected (1)"
+
+    # Uncheck row 2 and highlight rows 0 and 2: Run Selected must ignore Run checkboxes
+    win.jobs[2].enabled = False
+    win._refresh_queue_table()
+    win.queue_table.clearSelection()
+    for r in (0, 2):
+        win.queue_table.selectionModel().select(
+            win.queue_table.model().index(r, 0),
+            QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+        )
+    app.processEvents()
+
+    assert win.act_run_selected.text() == "Run Selected (2)"
+    assert win.act_transfer.text() == "Run Batch (2)"
+
+    win.act_run_selected.trigger()
+    for _ in range(200):
+        app.processEvents()
+        if win._active_batch_worker is None:
+            break
+        time.sleep(0.02)
+
+    assert win._active_batch_worker is None
+    assert win.jobs[0].status == BatchJobStatus.DONE
+    assert win.jobs[1].status == BatchJobStatus.PENDING
+    assert win.jobs[2].status == BatchJobStatus.DONE
+
+    with pikepdf.open(tgt1) as pdf1:
+        with pdf1.open_outline() as outline1:
+            assert len(outline1.root) == 2
+    with pikepdf.open(tgt3) as pdf3:
+        with pdf3.open_outline() as outline3:
+            assert len(outline3.root) == 2
+    assert tgt2.read_bytes() == orig_bytes
+
+    # Changing a transfer setting resets stale Done statuses back to Pending
+    win.cat_policies[TransferCategory.LINKS].setCurrentText("replace")
+    assert win.jobs[0].status == BatchJobStatus.PENDING
+    assert win.jobs[1].status == BatchJobStatus.PENDING
+    assert win.jobs[2].status == BatchJobStatus.PENDING
+
+    # Re-run row 0, then toggle overwrite target off and verify reset to Pending
+    win.queue_table.clearSelection()
+    win.queue_table.selectRow(0)
+    app.processEvents()
+    assert win.act_run_selected.text() == "Run Selected (1)"
+    win.act_run_selected.trigger()
+    for _ in range(200):
+        app.processEvents()
+        if win._active_batch_worker is None:
+            break
+        time.sleep(0.02)
+
+    assert win.jobs[0].status == BatchJobStatus.DONE
+    win.chk_in_place.setChecked(False)
+    assert win.jobs[0].status == BatchJobStatus.PENDING
+
+    app.processEvents()
+    win.close()
+
+
+def test_gui_selected_row_highlight_visibility(
+    monkeypatch, sample_book_pair: tuple[Path, Path], tmp_path: Path
+) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("PDF_CLONER_HOME", str(tmp_path / "home"))
+
+    app = QApplication.instance() or QApplication([])
+    app.setStyle("Fusion")
+    src, tgt = sample_book_pair
+
+    win = MainWindow()
+    assert "#1f6feb" in win.styleSheet()
+    assert "#1c56a8" in win.styleSheet()
+
+    win.add_jobs([BatchJob(source_path=src, target_path=tgt)])
+    win.jobs[0].status = BatchJobStatus.DONE
+    win._refresh_queue_table()
+    win.queue_table.selectRow(0)
+    win.show()
+    app.processEvents()
+
+    # Verify the selected status cell ("Done", custom green foreground) renders with blue bg & crisp white text
+    status_idx = win.queue_table.model().index(0, 6)
+    win.queue_table.scrollTo(status_idx)
+    app.processEvents()
+    status_rect = win.queue_table.visualRect(status_idx)
+    img = win.queue_table.viewport().grab().toImage()
+    colors = {
+        (c.red(), c.green(), c.blue())
+        for x in range(status_rect.left() + 1, status_rect.right())
+        for y in range(status_rect.top() + 1, status_rect.bottom())
+        for c in (img.pixelColor(x, y),)
+    }
+    assert any(b > r + 40 and b > 100 for r, g, b in colors)
+    assert any(r > 230 and g > 230 and b > 230 for r, g, b in colors)
+    assert not any(g > r + 40 and g < 160 and b < 90 for r, g, b in colors)
+
+    win.close()
+
+
+def test_gui_queue_ctrl_and_shift_single_click_selection(
+    monkeypatch, sample_book_pair: tuple[Path, Path], tmp_path: Path
+) -> None:
+    from PySide6.QtTest import QTest
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("PDF_CLONER_HOME", str(tmp_path / "home"))
+
+    app = QApplication.instance() or QApplication([])
+    src, tgt = sample_book_pair
+
+    srcs: list[Path] = []
+    tgts: list[Path] = []
+    for i in range(4):
+        sp = tmp_path / f"Src{i}.pdf"
+        tp = tmp_path / f"Tgt{i}.pdf"
+        sp.write_bytes(src.read_bytes())
+        tp.write_bytes(tgt.read_bytes())
+        srcs.append(sp)
+        tgts.append(tp)
+
+    win = MainWindow()
+    win.add_jobs([BatchJob(source_path=s, target_path=t) for s, t in zip(srcs, tgts)])
+    win.show()
+    app.processEvents()
+
+    def click_cell(table, row: int, col: int, modifier=Qt.KeyboardModifier.NoModifier) -> None:
+        idx = table.model().index(row, col)
+        table.scrollTo(idx)
+        app.processEvents()
+        pos = table.visualRect(idx).center()
+        QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, modifier, pos)
+        app.processEvents()
+
+    # Single click row 0
+    click_cell(win.queue_table, 0, 1)
+    assert win.queue_table.selected_row_indices() == [0]
+    assert win.act_run_selected.text() == "Run Selected (1)"
+
+    # Single Ctrl+click row 2 must add row 2 without needing double-click
+    click_cell(win.queue_table, 2, 1, Qt.KeyboardModifier.ControlModifier)
+    assert win.queue_table.selected_row_indices() == [0, 2]
+    assert win.act_run_selected.text() == "Run Selected (2)"
+
+    # Single Ctrl+click row 0 must deselect row 0 and keep row 2 selected
+    click_cell(win.queue_table, 0, 1, Qt.KeyboardModifier.ControlModifier)
+    assert win.queue_table.selected_row_indices() == [2]
+    assert win.act_run_selected.text() == "Run Selected (1)"
+
+    # Single click row 0, then Shift+click row 3 must select rows 0..3
+    click_cell(win.queue_table, 0, 1)
+    click_cell(win.queue_table, 3, 1, Qt.KeyboardModifier.ShiftModifier)
+    assert win.queue_table.selected_row_indices() == [0, 1, 2, 3]
+    assert win.act_run_selected.text() == "Run Selected (4)"
+
+    # Verify Ctrl+single-click also works in Source pool table
+    click_cell(win.source_pool_table, 0, 0)
+    click_cell(win.source_pool_table, 2, 0, Qt.KeyboardModifier.ControlModifier)
+    assert win.source_pool_table.selected_row_indices() == [0, 2]
+
+    win.close()
+
+
+def test_gui_add_folder_pairs_loads_all_pdfs_including_unpaired(
+    monkeypatch, sample_book_pair: tuple[Path, Path], tmp_path: Path
+) -> None:
+    from pdf_cloner.gui.dialogs import FolderPairDialog
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setenv("PDF_CLONER_HOME", str(tmp_path / "home"))
+
+    app = QApplication.instance() or QApplication([])
+    src_sample, tgt_sample = sample_book_pair
+
+    src_dir = tmp_path / "src_folder"
+    tgt_dir = tmp_path / "tgt_folder"
+    src_dir.mkdir()
+    tgt_dir.mkdir()
+
+    s_exact = src_dir / "Exact Book.pdf"
+    s_norm = src_dir / "Normalized Book (Finished).pdf"
+    s_fuzzy = src_dir / "The Card Games Bible.pdf"
+    s_unpaired = src_dir / "Unmatched Source Book.pdf"
+    (src_dir / "notes.txt").write_text("ignore me", encoding="utf-8")
+
+    t_exact = tgt_dir / "Exact Book.pdf"
+    t_norm = tgt_dir / "Normalized Book.pdf"
+    t_fuzzy = tgt_dir / "The Card Games Bible - Over 150 Games and Tricks.pdf"
+    t_unpaired = tgt_dir / "Completely Different Target.pdf"
+
+    for p in (s_exact, s_norm, s_fuzzy, s_unpaired):
+        p.write_bytes(src_sample.read_bytes())
+    for p in (t_exact, t_norm, t_fuzzy, t_unpaired):
+        p.write_bytes(tgt_sample.read_bytes())
+
+    # Verify dialog preview reports all files, matched pairs, and unpaired counts
+    preview_dlg = FolderPairDialog(source_dir=str(src_dir), target_dir=str(tgt_dir))
+    assert "4 source file(s)" in preview_dlg.preview_label.text()
+    assert "4 target PDF(s)" in preview_dlg.preview_label.text()
+    assert "3 auto-matched pair(s)" in preview_dlg.preview_label.text()
+    assert "1 unpaired source, 1 unpaired target" in preview_dlg.preview_label.text()
+    preview_dlg.close()
+
+    # Accept dialog through MainWindow._add_folders_dialog
+    monkeypatch.setattr(
+        FolderPairDialog, "exec", lambda self: FolderPairDialog.DialogCode.Accepted
+    )
+
+    win = MainWindow()
+    win._add_folders_dialog(source_dir=str(src_dir), target_dir=str(tgt_dir))
+
+    # All 4 source PDFs and all 4 target PDFs must be loaded (not just the exact matches!)
+    assert set(win.source_files) == {s_exact, s_norm, s_fuzzy, s_unpaired}
+    assert set(win.target_files) == {t_exact, t_norm, t_fuzzy, t_unpaired}
+    assert len(win.jobs) == 3
+    assert len(win.source_slots) == len(win.target_slots) == 5
+    # Rows 0..2 are paired; row 3 is unpaired source; row 4 is unpaired target
+    assert win.source_slots[3] == s_unpaired and win.target_slots[3] is None
+    assert win.source_slots[4] is None and win.target_slots[4] == t_unpaired
+
+    # Re-adding the same folder pair must deduplicate instead of adding duplicates
+    win._add_folders_dialog(source_dir=str(src_dir), target_dir=str(tgt_dir))
+    assert len(win.source_files) == 4
+    assert len(win.target_files) == 4
+    assert len(win.jobs) == 3
+
+    # Folder pair with 0 auto-matches must still load all PDFs from both folders
+    src_zero = tmp_path / "src_zero"
+    tgt_zero = tmp_path / "tgt_zero"
+    src_zero.mkdir()
+    tgt_zero.mkdir()
+    sz = src_zero / "Astronomy Atlas.pdf"
+    tz = tgt_zero / "Botany Field Guide.pdf"
+    sz.write_bytes(src_sample.read_bytes())
+    tz.write_bytes(tgt_sample.read_bytes())
+
+    win._add_folders_dialog(source_dir=str(src_zero), target_dir=str(tgt_zero))
+    assert sz in win.source_files
+    assert tz in win.target_files
+    assert len(win.source_files) == 5
+    assert len(win.target_files) == 5
+    assert len(win.jobs) == 3
+
+    app.processEvents()
+    win.close()

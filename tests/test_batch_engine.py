@@ -11,11 +11,13 @@ from pdf_cloner.engine import (
     discover_folder_pairs,
     load_manifest,
     save_manifest,
+    scan_folder_pair,
 )
 from pdf_cloner.models import (
     BatchJob,
     BatchJobStatus,
     BatchMappingMode,
+    PairMatchKind,
     TransferOptions,
 )
 
@@ -59,6 +61,82 @@ def test_discover_folder_pairs_recursive_case_insensitive_and_bundles(
     assert rec_jobs[0].offset == 1
     assert rec_jobs[1].is_bundle is True
     assert rec_jobs[1].output_path == out_dir / "Sub" / "BookB_cloned.pdf"
+
+
+def test_scan_folder_pair_returns_all_pdfs_multi_tier_and_unpaired(
+    sample_book_pair: tuple[Path, Path], tmp_path: Path
+) -> None:
+    src, tgt = sample_book_pair
+    src_dir = tmp_path / "src"
+    tgt_dir = tmp_path / "tgt"
+    out_dir = tmp_path / "out"
+    (src_dir / "SubA").mkdir(parents=True)
+    (src_dir / "SubB").mkdir(parents=True)
+    (tgt_dir / "SubA").mkdir(parents=True)
+    (tgt_dir / "SubB").mkdir(parents=True)
+
+    # Top-level exact, normalized, fuzzy, unpaired, bundle, and unsupported
+    s_exact = src_dir / "Exact Title.pdf"
+    s_norm = src_dir / "Normalized Title (Finished).pdf"
+    s_fuzzy = src_dir / "The Card Games Bible.pdf"
+    s_unpaired = src_dir / "Only In Source.pdf"
+    s_bundle = src_dir / "Only Bundle.pdfclone.zip"
+    (src_dir / "ignore.epub").write_bytes(b"epub")
+
+    t_exact = tgt_dir / "exact title.pdf"
+    t_norm = tgt_dir / "Normalized Title.pdf"
+    t_fuzzy = tgt_dir / "The Card Games Bible - Over 150 Games and Tricks.pdf"
+    t_unpaired = tgt_dir / "Only In Target.pdf"
+
+    for p in (s_exact, s_norm, s_fuzzy, s_unpaired):
+        p.write_bytes(src.read_bytes())
+    TransferEngine().export_bundle(src, s_bundle)
+    for p in (t_exact, t_norm, t_fuzzy, t_unpaired):
+        p.write_bytes(tgt.read_bytes())
+
+    # Nested same-filename files in two subfolders to verify exact relative-path precedence
+    s_sub_a = src_dir / "SubA" / "Shared.pdf"
+    s_sub_b = src_dir / "SubB" / "Shared.pdf"
+    t_sub_a = tgt_dir / "SubA" / "Shared.pdf"
+    t_sub_b = tgt_dir / "SubB" / "Shared.pdf"
+    for p in (s_sub_a, s_sub_b):
+        p.write_bytes(src.read_bytes())
+    for p in (t_sub_a, t_sub_b):
+        p.write_bytes(tgt.read_bytes())
+
+    # Non-recursive with bundles disabled
+    scan_flat = scan_folder_pair(
+        src_dir,
+        tgt_dir,
+        out_dir,
+        recursive=False,
+        include_bundles=False,
+        mapping_mode=BatchMappingMode.OFFSET,
+        offset=2,
+    )
+    assert set(scan_flat.source_files) == {s_exact, s_norm, s_fuzzy, s_unpaired}
+    assert set(scan_flat.target_files) == {t_exact, t_norm, t_fuzzy, t_unpaired}
+    assert len(scan_flat.paired_jobs) == 3
+    by_src = {j.source_path: j for j in scan_flat.paired_jobs}
+    assert by_src[s_exact].target_path == t_exact
+    assert by_src[s_exact].pair_match_kind == PairMatchKind.EXACT
+    assert by_src[s_norm].target_path == t_norm
+    assert by_src[s_norm].pair_match_kind == PairMatchKind.NORMALIZED
+    assert by_src[s_fuzzy].target_path == t_fuzzy
+    assert by_src[s_fuzzy].pair_match_kind == PairMatchKind.FUZZY
+    assert by_src[s_fuzzy].output_path == out_dir / f"{t_fuzzy.stem}_cloned.pdf"
+    assert by_src[s_fuzzy].mapping_mode == BatchMappingMode.OFFSET
+    assert by_src[s_fuzzy].offset == 2
+    assert scan_flat.unpaired_sources == [s_unpaired]
+    assert scan_flat.unpaired_targets == [t_unpaired]
+
+    # Recursive with bundles enabled preserves subfolder pairing and includes bundle in unpaired_sources
+    scan_rec = scan_folder_pair(src_dir, tgt_dir, out_dir, recursive=True, include_bundles=True)
+    rec_by_src = {j.source_path: j for j in scan_rec.paired_jobs}
+    assert rec_by_src[s_sub_a].target_path == t_sub_a
+    assert rec_by_src[s_sub_b].target_path == t_sub_b
+    assert set(scan_rec.unpaired_sources) == {s_unpaired, s_bundle}
+    assert scan_rec.unpaired_targets == [t_unpaired]
 
 
 def test_manifest_roundtrip_and_legacy_list(

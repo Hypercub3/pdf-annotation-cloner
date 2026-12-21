@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from pdf_cloner.engine import discover_folder_pairs
+from pdf_cloner.engine import FolderPairScan, scan_folder_pair
 from pdf_cloner.models import BatchJob, BatchMappingMode
 
 
@@ -103,7 +103,8 @@ class FolderPairDialog(QDialog):
 
         layout.addLayout(form)
 
-        self.preview_label = QLabel("Matched 0 pairs")
+        self.preview_label = QLabel("No PDF or bundle files found")
+        self.preview_label.setWordWrap(True)
         layout.addWidget(self.preview_label)
 
         buttons = QDialogButtonBox(
@@ -134,17 +135,27 @@ class FolderPairDialog(QDialog):
         self.ranges_edit.setVisible(is_ranges)
 
     def _update_preview(self) -> None:
-        jobs = self.discovered_jobs()
-        self.preview_label.setText(f"Matched {len(jobs)} pair(s)")
+        scan = self.discovered_scan()
+        n_src = len(scan.source_files)
+        n_tgt = len(scan.target_files)
+        if n_src == 0 and n_tgt == 0:
+            self.preview_label.setText("No PDF or bundle files found")
+            return
+        self.preview_label.setText(
+            f"Found {n_src} source file(s), {n_tgt} target PDF(s) — "
+            f"{len(scan.paired_jobs)} auto-matched pair(s) "
+            f"({len(scan.unpaired_sources)} unpaired source, "
+            f"{len(scan.unpaired_targets)} unpaired target)"
+        )
 
-    def discovered_jobs(self) -> list[BatchJob]:
+    def discovered_scan(self) -> FolderPairScan:
         src = self.src_dir_edit.text().strip()
         tgt = self.tgt_dir_edit.text().strip()
         if not src or not tgt:
-            return []
+            return FolderPairScan([], [], [], [], [])
         out = self.out_dir_edit.text().strip() or None
         mode = BatchMappingMode(str(self.mode_combo.currentData()))
-        return discover_folder_pairs(
+        return scan_folder_pair(
             Path(src),
             Path(tgt),
             Path(out) if out else None,
@@ -154,3 +165,6 @@ class FolderPairDialog(QDialog):
             offset=self.offset_spin.value(),
             ranges=self.ranges_edit.text().strip(),
         )
+
+    def discovered_jobs(self) -> list[BatchJob]:
+        return self.discovered_scan().paired_jobs
