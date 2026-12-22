@@ -239,35 +239,44 @@ def test_gui_drag_drop_pools_auto_pair_manual_link_and_multiselect_remove(
 
     win = MainWindow()
 
-    # Side-by-side 2-column boxes with full folder path in tooltips
+    # Side-by-side 2-column unpaired pool boxes (File, Folder) with full path in tooltips
     assert win.source_pool_table.columnCount() == 2
     assert win.target_pool_table.columnCount() == 2
 
-    # Drop a folder (with nested PDF + unsupported txt) into Source pool
+    # Drop a folder (with nested PDF + unsupported txt) into Unpaired Sources
     ev_src, _mime_src = _make_drop_event([src_dir])
     win.source_pool_table.dropEvent(ev_src)
+    assert len(win.unpaired_sources) == 4
     assert len(win.source_files) == 4
     assert win.source_pool_table.rowCount() == 4
-    assert win.target_pool_table.rowCount() == 4
-    assert win.source_pool_table.item(0, 0).toolTip() == str(win.source_slots[0])
-    # Must NOT have alternated source files into targets
+    assert win.target_pool_table.rowCount() == 0
+    assert win.source_pool_table.item(0, 0).toolTip() == str(win.unpaired_sources[0])
+    # Must NOT have alternated source files into targets or auto-paired silently
     assert len(win.target_files) == 0
     assert len(win.jobs) == 0
 
-    # Drop all 4 target PDFs in scrambled order into Target pool:
-    # must NOT auto-reorder on drop (1:1 positional order preserved until Auto-Pair is clicked)
+    # Drop all 4 target PDFs in scrambled order into Unpaired Targets:
+    # stays in unpaired pool until Auto-Pair, Pair in Order, or Link is triggered
     ev_tgt, _mime_tgt = _make_drop_event([t4, t3, t2, t1])
     win.target_pool_table.dropEvent(ev_tgt)
+    assert win.unpaired_targets == [t4, t3, t2, t1]
     assert len(win.target_files) == 4
-    assert win.target_slots == [t4, t3, t2, t1]
-    assert len(win.jobs) == 4
-    assert win.jobs[0].target_path == t4
+    assert len(win.jobs) == 0
 
-    # Clicking Auto-Pair aligns matched pairs on rows 0..2 and separates unmatched leftovers via blank slots
+    # Reordering within Unpaired Targets (Move Up / Move Down) updates pool order cleanly
+    win._select_pool_indices("target", [1])
+    win.btn_tgt_up.click()
+    assert win.unpaired_targets[:2] == [t3, t4]
+    win.btn_tgt_down.click()
+    assert win.unpaired_targets[:2] == [t4, t3]
+
+    # Clicking Auto-Pair moves matched pairs into Paired Transfer Queue, leaving only unmatched files in top pools
     win.btn_auto_pair.click()
     assert len(win.jobs) == 3
-    assert len(win.source_slots) == 5
-    assert len(win.target_slots) == 5
+    assert win.unpaired_sources == [s4]
+    assert win.unpaired_targets == [t4]
+    assert win.source_pool_table.rowCount() == 1
+    assert win.target_pool_table.rowCount() == 1
     by_src = {j.source_path: j for j in win.jobs}
     assert by_src[s1].target_path == t1
     assert by_src[s1].pair_match_kind == PairMatchKind.NORMALIZED
@@ -275,45 +284,28 @@ def test_gui_drag_drop_pools_auto_pair_manual_link_and_multiselect_remove(
     assert by_src[s2].pair_match_kind == PairMatchKind.FUZZY
     assert by_src[s3].target_path == t3
     assert by_src[s3].pair_match_kind == PairMatchKind.EXACT
-    # Row 3 = (s4, None), Row 4 = (None, t4)
-    assert win.source_slots[3] == s4 and win.target_slots[3] is None
-    assert win.source_slots[4] is None and win.target_slots[4] == t4
 
-    # Rearranging rows changes 1-to-1 pairing: move Target row 4 (t4) up onto row 3 (aligned with s4)
-    win._reorder_slots("target", [4], 3)
-    assert win.source_slots[3] == s4 and win.target_slots[3] == t4
+    # Pair in Order pairs remaining unpaired files (s4 <-> t4) and empties both unpaired pools
+    win.btn_pair_in_order.click()
     assert len(win.jobs) == 4
+    assert win.unpaired_sources == []
+    assert win.unpaired_targets == []
+    assert win.jobs[3].source_path == s4 and win.jobs[3].target_path == t4
 
-    # Test Move Up / Move Down nudging on Target side changes pairing between rows 0 and 1
-    orig_row0_tgt = win.target_slots[0]
-    orig_row1_tgt = win.target_slots[1]
-    win._select_pool_slots("target", [1])
-    win.btn_tgt_up.click()
-    assert win.target_slots[0] == orig_row1_tgt
-    assert win.target_slots[1] == orig_row0_tgt
-    # Move back down to restore
-    win.btn_tgt_down.click()
-    assert win.target_slots[0] == orig_row0_tgt
-    assert win.target_slots[1] == orig_row1_tgt
-
-    # Unlink row 3 (s4 <-> t4): separates back into unpaired slots keeping both files
+    # Unlink row 3 (s4 <-> t4): moves both files back to Unpaired Sources and Unpaired Targets
     win.queue_table.clearSelection()
     win.queue_table.selectRow(3)
     win.btn_unlink_selected.click()
     assert len(win.jobs) == 3
+    assert win.unpaired_sources == [s4]
+    assert win.unpaired_targets == [t4]
     assert s4 in win.source_files and t4 in win.target_files
 
-    # Unpaired Only filter shows only unpaired rows (rows 3 and 4)
-    win.chk_unpaired_only.setChecked(True)
-    assert win.source_pool_table.rowCount() == 2
-    assert win.target_pool_table.rowCount() == 2
-    win.chk_unpaired_only.setChecked(False)
-    assert win.source_pool_table.rowCount() == 5
-
-    # Manual link aligns & pins s4 with t4 and survives re-running Auto-Pair
+    # Manual link pairs & pins s4 with t4, moving them out of unpaired pools into the queue
     win.link_files(s4, t4)
     assert len(win.jobs) == 4
-    win.btn_auto_pair.click()
+    assert win.unpaired_sources == []
+    assert win.unpaired_targets == []
     by_src = {j.source_path: j for j in win.jobs}
     assert by_src[s4].target_path == t4
     assert by_src[s4].pair_pinned is True
@@ -334,25 +326,35 @@ def test_gui_drag_drop_pools_auto_pair_manual_link_and_multiselect_remove(
     assert win.jobs[2].enabled is True
     assert win.jobs[3].enabled is False
 
-    # Multi-select Delete key in Source box replaces selected slots with BLANK slots (preserving row 3!)
-    row3_src_before = win.source_slots[3]
-    row3_tgt_before = win.target_slots[3]
-    win._select_pool_slots("source", [0, 1])
+    # Unlink rows 0 & 1 back into unpaired pools, then Delete key removes them from Unpaired Sources without affecting remaining pairs
+    win.queue_table.clearSelection()
+    for r in (0, 1):
+        win.queue_table.selectionModel().select(
+            win.queue_table.model().index(r, 0),
+            QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+        )
+    win.btn_unlink_selected.click()
+    assert len(win.jobs) == 2
+    assert len(win.unpaired_sources) == 2
+    assert len(win.unpaired_targets) == 2
+
+    win._select_pool_indices("source", [0, 1])
     del_ev = QKeyEvent(
         QKeyEvent.Type.KeyPress, Qt.Key.Key_Delete, Qt.KeyboardModifier.NoModifier
     )
     win.source_pool_table.keyPressEvent(del_ev)
-    assert win.source_slots[0] is None
-    assert win.source_slots[1] is None
-    assert win.source_slots[3] == row3_src_before
-    assert win.target_slots[3] == row3_tgt_before
+    assert win.unpaired_sources == []
+    assert len(win.unpaired_targets) == 2
     assert len(win.jobs) == 2
 
-    # Dropping a single new file directly onto blank slot 0 fills slot 0!
+    # Dropping a new source file adds to Unpaired Sources; cross-box drop pairs it with unpaired target 0
     new_src = tmp_path / "Replacement.pdf"
     new_src.write_bytes(src_sample.read_bytes())
-    win.add_source_files([new_src], drop_slot=0)
-    assert win.source_slots[0] == new_src
+    win.add_source_files([new_src])
+    assert win.unpaired_sources == [new_src]
+    win._on_cross_box_drop("source", 0, 0)
+    assert win.unpaired_sources == []
+    assert len(win.unpaired_targets) == 1
     assert len(win.jobs) == 3
 
     # Multi-select Remove in Paired Queue removes both selected rows
@@ -365,7 +367,7 @@ def test_gui_drag_drop_pools_auto_pair_manual_link_and_multiselect_remove(
     win.btn_remove_job.click()
     assert len(win.jobs) == 1
 
-    # Swap Sources <-> Targets swaps remaining files cleanly
+    # Swap Sources <-> Targets swaps remaining files cleanly across both unpaired pools and paired queue
     prev_src_count = len(win.source_files)
     prev_tgt_count = len(win.target_files)
     win.btn_swap_pools.click()
@@ -828,7 +830,14 @@ def test_gui_queue_ctrl_and_shift_single_click_selection(
     assert win.queue_table.selected_row_indices() == [0, 1, 2, 3]
     assert win.act_run_selected.text() == "Run Selected (4)"
 
-    # Verify Ctrl+single-click also works in Source pool table
+    # Verify Ctrl+single-click also works in Unpaired Sources pool table
+    unpaired_extra: list[Path] = []
+    for i in range(3):
+        up = tmp_path / f"Unpaired{i}.pdf"
+        up.write_bytes(src.read_bytes())
+        unpaired_extra.append(up)
+    win.add_source_files(unpaired_extra)
+    app.processEvents()
     click_cell(win.source_pool_table, 0, 0)
     click_cell(win.source_pool_table, 2, 0, Qt.KeyboardModifier.ControlModifier)
     assert win.source_pool_table.selected_row_indices() == [0, 2]
@@ -888,10 +897,9 @@ def test_gui_add_folder_pairs_loads_all_pdfs_including_unpaired(
     assert set(win.source_files) == {s_exact, s_norm, s_fuzzy, s_unpaired}
     assert set(win.target_files) == {t_exact, t_norm, t_fuzzy, t_unpaired}
     assert len(win.jobs) == 3
-    assert len(win.source_slots) == len(win.target_slots) == 5
-    # Rows 0..2 are paired; row 3 is unpaired source; row 4 is unpaired target
-    assert win.source_slots[3] == s_unpaired and win.target_slots[3] is None
-    assert win.source_slots[4] is None and win.target_slots[4] == t_unpaired
+    # Unpaired files land cleanly in Unpaired Sources and Unpaired Targets (no blank spacers)
+    assert win.unpaired_sources == [s_unpaired]
+    assert win.unpaired_targets == [t_unpaired]
 
     # Re-adding the same folder pair must deduplicate instead of adding duplicates
     win._add_folders_dialog(source_dir=str(src_dir), target_dir=str(tgt_dir))

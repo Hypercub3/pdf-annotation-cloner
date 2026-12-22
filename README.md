@@ -22,9 +22,9 @@ A **portable Windows GUI & CLI utility** for transferring book customizations �
   - `.xfdf` (ISO 19444-1 comments/annotations interoperability)
 - **Desktop GUI & CLI**:
   - Windows desktop GUI with editable and drag-and-drop source/target file path inputs, live side-by-side alignment preview, and full CLI (`inspect`, `match`, `transfer`, `export`, `import`, `batch`).
-- **Unified Side-by-Side Pairing & Batch Queue GUI**:
-  - Dedicated **Source** and **Target** boxes aligned row-for-row with synchronized scrolling, internal drag-to-reorder, cross-box drag-to-pair, and blank spacer slots so removing or keeping unmatched files never shifts unrelated pairs.
-  - On-demand multi-tier **Auto-Pair** (`Pinned -> Exact -> Normalized -> Fuzzy`) with manual **Link Selected**, **Unlink**, and **Swap S↔T** controls, plus a **Paired Transfer Queue** supporting **Batch** actions (**Add Folders...** loads all discovered files using multi-tier pairing while preserving unpaired files in blank-spacer rows for manual linking, **Load/Save Manifest**, **Apply Mapping to All**, **Cancel**, **Retry Failed**) and per-row inspection.
+- **Unified Unpaired Pools & Paired Transfer Queue GUI**:
+  - Dedicated **Unpaired Sources** and **Unpaired Targets** staging pools (drag-and-drop files/folders, reorder, or drag a file across boxes to pair it) paired cleanly into a **Paired Transfer Queue** with no blank-slot spacers.
+  - On-demand multi-tier **Auto-Pair** (`Exact -> Normalized -> Fuzzy`), **Pair in Order** (`1:1` positional pairing for mismatched filenames), **Link Selected**, **Unlink**, and **Swap S↔T** controls, plus **Batch** actions (**Add Folder Pairs...** loads matched pairs into the queue and leftovers into the unpaired pools, **Load/Save Manifest**, **Apply Mapping to All**, **Cancel**, **Retry Failed**) and per-row inspection.
   - Responsive layout with wrapping toolbars, collapsible **Transfer Settings** bar, interactive column headers with double-click fit-to-content, persisted pane/column widths in `config/settings.json`, and Windows `>260`-character long-path drag-and-drop support.
 - **Fully Portable**:
   - Settings are stored in `./config/settings.json` next to the executable (never writes to `%APPDATA%` or the Windows Registry).

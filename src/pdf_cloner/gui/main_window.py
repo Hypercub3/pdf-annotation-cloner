@@ -46,7 +46,7 @@ from pdf_cloner.bundle import ExtractedBundle
 from pdf_cloner.engine import (
     FolderPairScan,
     PdfInspection,
-    build_auto_paired_slots,
+    auto_pair_pools,
     classify_file_pair,
     collect_dropped_files,
     is_supported_source_file,
@@ -54,6 +54,7 @@ from pdf_cloner.engine import (
     load_manifest,
     load_mapping_file,
     norm_path_key,
+    pair_pools_in_order,
     save_manifest,
     save_mapping_file,
 )
@@ -62,7 +63,7 @@ from pdf_cloner.gui.dialogs import FolderPairDialog
 from pdf_cloner.gui.preview_widget import SideBySidePreviewWidget
 from pdf_cloner.gui.resources import load_app_icon
 from pdf_cloner.gui.widgets import (
-    SLOT_INDEX_ROLE,
+    POOL_INDEX_ROLE,
     CollapsibleSection,
     DropGroupBox,
     FilePoolTable,
@@ -216,11 +217,9 @@ class MainWindow(QMainWindow):
 
         self.settings = PortableSettings.load()
 
-        # Side-by-side 1-to-1 file slots (None = blank spacer slot) & paired queue state
-        self.source_slots: list[Path | None] = []
-        self.target_slots: list[Path | None] = []
-        self._pinned_pairs: set[tuple[str, str]] = set()
-        self._syncing_scroll: bool = False
+        # Unpaired staging pools & explicit paired transfer queue (single source of truth)
+        self.unpaired_sources: list[Path] = []
+        self.unpaired_targets: list[Path] = []
         self.jobs: list[BatchJob] = []
         self._current_job_index: int = -1
         self._active_batch_worker: BatchTransferWorker | None = None
@@ -309,13 +308,39 @@ class MainWindow(QMainWindow):
 
     @property
     def source_files(self) -> list[Path]:
-        """Non-empty Source file paths in current slot order."""
-        return [p for p in self.source_slots if p is not None]
+        """All unique loaded Source file paths (paired queue jobs first, then unpaired pool)."""
+        out: list[Path] = []
+        seen: set[str] = set()
+        for job in self.jobs:
+            if job.source_path is not None:
+                k = norm_path_key(job.source_path)
+                if k not in seen:
+                    seen.add(k)
+                    out.append(job.source_path)
+        for p in self.unpaired_sources:
+            k = norm_path_key(p)
+            if k not in seen:
+                seen.add(k)
+                out.append(p)
+        return out
 
     @property
     def target_files(self) -> list[Path]:
-        """Non-empty Target file paths in current slot order."""
-        return [p for p in self.target_slots if p is not None]
+        """All unique loaded Target file paths (paired queue jobs first, then unpaired pool)."""
+        out: list[Path] = []
+        seen: set[str] = set()
+        for job in self.jobs:
+            if job.target_path is not None:
+                k = norm_path_key(job.target_path)
+                if k not in seen:
+                    seen.add(k)
+                    out.append(job.target_path)
+        for p in self.unpaired_targets:
+            k = norm_path_key(p)
+            if k not in seen:
+                seen.add(k)
+                out.append(p)
+        return out
 
     def _build_left_file_pane(self) -> QWidget:
         pane = QWidget()
@@ -334,19 +359,15 @@ class MainWindow(QMainWindow):
         self.filter_edit.textChanged.connect(self._apply_filters)
         filter_row.addWidget(self.filter_edit)
 
-        self.chk_unpaired_only = QCheckBox("Unpaired Only")
-        self.chk_unpaired_only.toggled.connect(self._apply_filters)
-        filter_row.addWidget(self.chk_unpaired_only)
-
         self.chk_recursive_drop = QCheckBox("Include Subfolders")
         self.chk_recursive_drop.setChecked(True)
         self.chk_recursive_drop.setToolTip(
-            "When dropping folders into Source or Target boxes, also scan nested subfolders."
+            "When dropping folders into Unpaired Sources or Targets, also scan nested subfolders."
         )
         filter_row.addWidget(self.chk_recursive_drop)
         layout.addWidget(filter_row)
 
-        # Vertical splitter: Top = side-by-side Source & Target boxes | Bottom = Paired Queue
+        # Vertical splitter: Top = Unpaired Source & Target pools | Bottom = Paired Queue
         self.left_vsplitter = QSplitter(Qt.Orientation.Vertical)
         self.left_vsplitter.setChildrenCollapsible(False)
         layout.addWidget(self.left_vsplitter, 1)
@@ -354,8 +375,8 @@ class MainWindow(QMainWindow):
         self.top_hsplitter = QSplitter(Qt.Orientation.Horizontal)
         self.top_hsplitter.setChildrenCollapsible(False)
 
-        # 1a. Left Box: Source Files
-        self.source_box = DropGroupBox("Source Files (0)")
+        # 1a. Left Box: Unpaired Sources
+        self.source_box = DropGroupBox("Unpaired Sources (0)")
         self.source_box.setMinimumWidth(120)
         self.source_box.files_dropped.connect(lambda paths: self.add_source_files(paths))
         src_layout = QVBoxLayout(self.source_box)
@@ -375,59 +396,55 @@ class MainWindow(QMainWindow):
 
         self.btn_src_up = QPushButton("▲")
         self.btn_src_up.setMaximumWidth(28)
-        self.btn_src_up.setToolTip("Move selected Source row(s) up (Alt+Up)")
-        self.btn_src_up.clicked.connect(lambda: self._move_selected_slots("source", -1))
+        self.btn_src_up.setToolTip("Move selected unpaired Source row(s) up (Alt+Up)")
+        self.btn_src_up.clicked.connect(lambda: self._move_selected_pool_items("source", -1))
         src_bar.addWidget(self.btn_src_up)
 
         self.btn_src_down = QPushButton("▼")
         self.btn_src_down.setMaximumWidth(28)
-        self.btn_src_down.setToolTip("Move selected Source row(s) down (Alt+Down)")
-        self.btn_src_down.clicked.connect(lambda: self._move_selected_slots("source", 1))
+        self.btn_src_down.setToolTip("Move selected unpaired Source row(s) down (Alt+Down)")
+        self.btn_src_down.clicked.connect(lambda: self._move_selected_pool_items("source", 1))
         src_bar.addWidget(self.btn_src_down)
 
         self.btn_remove_src = QPushButton("Remove")
-        self.btn_remove_src.setToolTip("Remove selected Source file(s), leaving blank slot(s) (Delete)")
+        self.btn_remove_src.setToolTip("Remove selected unpaired Source file(s) (Delete)")
         self.btn_remove_src.clicked.connect(self._remove_selected_source_files)
         src_bar.addWidget(self.btn_remove_src)
 
         self.btn_clear_src = QPushButton("Clear")
+        self.btn_clear_src.setToolTip("Clear all unpaired Source files")
         self.btn_clear_src.clicked.connect(self._clear_source_files)
         src_bar.addWidget(self.btn_clear_src)
         src_layout.addWidget(src_bar)
 
         self.source_pool_table = FilePoolTable(
             "source",
-            "Drop Source PDFs, Bundles, or Folders here\n(Drag rows to reorder 1:1 pairing)",
+            "Drop Source PDFs, Bundles, or Folders here\n(Auto-Pair, Link, or drag onto a Target)",
         )
         self.source_pool_table.setMinimumWidth(100)
-        self.source_pool_table.files_dropped.connect(
-            lambda paths, slot: self.add_source_files(paths, drop_slot=slot)
-        )
+        self.source_pool_table.files_dropped.connect(self.add_source_files)
         self.source_pool_table.rows_reordered.connect(
-            lambda slots, ins: self._reorder_slots("source", slots, ins)
+            lambda indices, ins: self._reorder_pool("source", indices, ins)
         )
         self.source_pool_table.cross_box_dropped.connect(
-            lambda other_slot, own_slot: self._on_cross_box_drop("target", other_slot, own_slot)
+            lambda other_idx, own_idx: self._on_cross_box_drop("target", other_idx, own_idx)
         )
         self.source_pool_table.delete_requested.connect(self._remove_selected_source_files)
         self.source_pool_table.move_up_requested.connect(
-            lambda: self._move_selected_slots("source", -1)
+            lambda: self._move_selected_pool_items("source", -1)
         )
         self.source_pool_table.move_down_requested.connect(
-            lambda: self._move_selected_slots("source", 1)
+            lambda: self._move_selected_pool_items("source", 1)
         )
         self.source_pool_table.customContextMenuRequested.connect(
             self._show_source_pool_context_menu
         )
         self.source_pool_table.itemSelectionChanged.connect(self._update_pairing_buttons)
-        self.source_pool_table.cellDoubleClicked.connect(
-            lambda row, _col: self._jump_to_pool_job("source", row)
-        )
         src_layout.addWidget(self.source_pool_table, 1)
         self.top_hsplitter.addWidget(self.source_box)
 
-        # 1b. Right Box: Target Files
-        self.target_box = DropGroupBox("Target Files (0)")
+        # 1b. Right Box: Unpaired Targets
+        self.target_box = DropGroupBox("Unpaired Targets (0)")
         self.target_box.setMinimumWidth(120)
         self.target_box.files_dropped.connect(lambda paths: self.add_target_files(paths))
         tgt_layout = QVBoxLayout(self.target_box)
@@ -447,65 +464,53 @@ class MainWindow(QMainWindow):
 
         self.btn_tgt_up = QPushButton("▲")
         self.btn_tgt_up.setMaximumWidth(28)
-        self.btn_tgt_up.setToolTip("Move selected Target row(s) up (Alt+Up)")
-        self.btn_tgt_up.clicked.connect(lambda: self._move_selected_slots("target", -1))
+        self.btn_tgt_up.setToolTip("Move selected unpaired Target row(s) up (Alt+Up)")
+        self.btn_tgt_up.clicked.connect(lambda: self._move_selected_pool_items("target", -1))
         tgt_bar.addWidget(self.btn_tgt_up)
 
         self.btn_tgt_down = QPushButton("▼")
         self.btn_tgt_down.setMaximumWidth(28)
-        self.btn_tgt_down.setToolTip("Move selected Target row(s) down (Alt+Down)")
-        self.btn_tgt_down.clicked.connect(lambda: self._move_selected_slots("target", 1))
+        self.btn_tgt_down.setToolTip("Move selected unpaired Target row(s) down (Alt+Down)")
+        self.btn_tgt_down.clicked.connect(lambda: self._move_selected_pool_items("target", 1))
         tgt_bar.addWidget(self.btn_tgt_down)
 
         self.btn_remove_tgt = QPushButton("Remove")
-        self.btn_remove_tgt.setToolTip("Remove selected Target file(s), leaving blank slot(s) (Delete)")
+        self.btn_remove_tgt.setToolTip("Remove selected unpaired Target file(s) (Delete)")
         self.btn_remove_tgt.clicked.connect(self._remove_selected_target_files)
         tgt_bar.addWidget(self.btn_remove_tgt)
 
         self.btn_clear_tgt = QPushButton("Clear")
+        self.btn_clear_tgt.setToolTip("Clear all unpaired Target files")
         self.btn_clear_tgt.clicked.connect(self._clear_target_files)
         tgt_bar.addWidget(self.btn_clear_tgt)
         tgt_layout.addWidget(tgt_bar)
 
         self.target_pool_table = FilePoolTable(
             "target",
-            "Drop Target PDFs or Folders here\n(Drag rows to reorder 1:1 pairing)",
+            "Drop Target PDFs or Folders here\n(Auto-Pair, Link, or drag onto a Source)",
         )
         self.target_pool_table.setMinimumWidth(100)
-        self.target_pool_table.files_dropped.connect(
-            lambda paths, slot: self.add_target_files(paths, drop_slot=slot)
-        )
+        self.target_pool_table.files_dropped.connect(self.add_target_files)
         self.target_pool_table.rows_reordered.connect(
-            lambda slots, ins: self._reorder_slots("target", slots, ins)
+            lambda indices, ins: self._reorder_pool("target", indices, ins)
         )
         self.target_pool_table.cross_box_dropped.connect(
-            lambda other_slot, own_slot: self._on_cross_box_drop("source", other_slot, own_slot)
+            lambda other_idx, own_idx: self._on_cross_box_drop("source", other_idx, own_idx)
         )
         self.target_pool_table.delete_requested.connect(self._remove_selected_target_files)
         self.target_pool_table.move_up_requested.connect(
-            lambda: self._move_selected_slots("target", -1)
+            lambda: self._move_selected_pool_items("target", -1)
         )
         self.target_pool_table.move_down_requested.connect(
-            lambda: self._move_selected_slots("target", 1)
+            lambda: self._move_selected_pool_items("target", 1)
         )
         self.target_pool_table.customContextMenuRequested.connect(
             self._show_target_pool_context_menu
         )
         self.target_pool_table.itemSelectionChanged.connect(self._update_pairing_buttons)
-        self.target_pool_table.cellDoubleClicked.connect(
-            lambda row, _col: self._jump_to_pool_job("target", row)
-        )
         tgt_layout.addWidget(self.target_pool_table, 1)
         self.top_hsplitter.addWidget(self.target_box)
         self.top_hsplitter.setSizes([285, 285])
-
-        # Synchronize vertical scrolling between side-by-side Source and Target boxes
-        self.source_pool_table.verticalScrollBar().valueChanged.connect(
-            self._on_source_scroll_changed
-        )
-        self.target_pool_table.verticalScrollBar().valueChanged.connect(
-            self._on_target_scroll_changed
-        )
 
         self.left_vsplitter.addWidget(self.top_hsplitter)
 
@@ -520,29 +525,37 @@ class MainWindow(QMainWindow):
         pair_bar = FlowBar(margin=0, h_spacing=4, v_spacing=3)
         self.btn_auto_pair = QPushButton("Auto-Pair")
         self.btn_auto_pair.setToolTip(
-            "Reorder Source & Target rows to align best matches (Exact → Normalized → Fuzzy), "
-            "keeping pinned manual pairs and separating unmatched files with blank slots."
+            "Match unpaired Sources & Targets (Exact → Normalized → Fuzzy) "
+            "and move matched pairs into the Paired Transfer Queue."
         )
         self.btn_auto_pair.clicked.connect(self._run_auto_pair_button)
         pair_bar.addWidget(self.btn_auto_pair)
 
+        self.btn_pair_in_order = QPushButton("Pair in Order")
+        self.btn_pair_in_order.setToolTip(
+            "Pair remaining unpaired Sources & Targets 1-to-1 in their current list order "
+            "and move them into the Paired Transfer Queue."
+        )
+        self.btn_pair_in_order.clicked.connect(self._run_pair_in_order_button)
+        pair_bar.addWidget(self.btn_pair_in_order)
+
         self.btn_link_selected = QPushButton("Link Selected")
         self.btn_link_selected.setToolTip(
-            "Align and pin 1 selected Source file with 1 selected Target file on the same row."
+            "Pair 1 selected unpaired Source file with 1 selected unpaired Target file."
         )
         self.btn_link_selected.clicked.connect(self._link_selected_pool_files)
         pair_bar.addWidget(self.btn_link_selected)
 
         self.btn_unlink_selected = QPushButton("Unlink")
         self.btn_unlink_selected.setToolTip(
-            "Separate selected pair(s) into unpaired slots while keeping both files in the boxes."
+            "Move selected pair(s) back into the Unpaired Sources and Targets boxes."
         )
         self.btn_unlink_selected.clicked.connect(self._unlink_selected_queue_jobs)
         pair_bar.addWidget(self.btn_unlink_selected)
 
         self.btn_swap_pools = QPushButton("Swap S↔T")
         self.btn_swap_pools.setToolTip(
-            "Swap all PDFs between Source Files and Target Files (preserving row positions)."
+            "Swap PDFs between Source and Target across both unpaired pools and paired jobs."
         )
         self.btn_swap_pools.clicked.connect(self._swap_source_and_target_pools)
         pair_bar.addWidget(self.btn_swap_pools)
@@ -609,24 +622,6 @@ class MainWindow(QMainWindow):
         self.left_vsplitter.setSizes([420, 280])
 
         return pane
-
-    def _on_source_scroll_changed(self, value: int) -> None:
-        if self._syncing_scroll:
-            return
-        self._syncing_scroll = True
-        try:
-            self.target_pool_table.verticalScrollBar().setValue(value)
-        finally:
-            self._syncing_scroll = False
-
-    def _on_target_scroll_changed(self, value: int) -> None:
-        if self._syncing_scroll:
-            return
-        self._syncing_scroll = True
-        try:
-            self.source_pool_table.verticalScrollBar().setValue(value)
-        finally:
-            self._syncing_scroll = False
 
     def _build_right_workspace_pane(self) -> QWidget:
         pane = QWidget()
@@ -1006,85 +1001,23 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
     # ------------------------------------------------------------------
-    # Side-by-Side 1-to-1 File Slots & Auto/Manual Pairing
+    # Unpaired File Pools & Auto/Manual Pairing
     # ------------------------------------------------------------------
 
-    def _normalize_slots(self) -> None:
-        """Pad Source and Target slot lists to equal length and trim trailing double-blanks."""
-        n = max(len(self.source_slots), len(self.target_slots))
-        if len(self.source_slots) < n:
-            self.source_slots.extend([None] * (n - len(self.source_slots)))
-        if len(self.target_slots) < n:
-            self.target_slots.extend([None] * (n - len(self.target_slots)))
-        while self.source_slots and self.source_slots[-1] is None and self.target_slots[-1] is None:
-            self.source_slots.pop()
-            self.target_slots.pop()
+    def _pool_for_role(self, role: str) -> list[Path]:
+        return self.unpaired_sources if role == "source" else self.unpaired_targets
 
-    def _slots_for_role(self, role: str) -> list[Path | None]:
-        return self.source_slots if role == "source" else self.target_slots
+    def _remove_path_from_pool(self, role: str, path: Path) -> bool:
+        pool = self._pool_for_role(role)
+        key = norm_path_key(path)
+        for idx, p in enumerate(pool):
+            if norm_path_key(p) == key:
+                pool.pop(idx)
+                return True
+        return False
 
-    def _sync_jobs_from_slots(self, *, preserve_draft_job: BatchJob | None = None) -> None:
-        """Rebuild paired queue jobs 1-to-1 from aligned ``(source_slots[i], target_slots[i])`` rows."""
-        self._normalize_slots()
-        cur_job = self._current_job()
-
-        # Index existing jobs by (src_key, tgt_key) queue so duplicate pairs still reuse cleanly
-        existing_by_pair: dict[tuple[str, str], list[BatchJob]] = {}
-        for job in self.jobs:
-            if job.source_path is not None and job.target_path is not None:
-                pk = (norm_path_key(job.source_path), norm_path_key(job.target_path))
-                existing_by_pair.setdefault(pk, []).append(job)
-
-        new_jobs: list[BatchJob] = []
-        for s_path, t_path in zip(self.source_slots, self.target_slots):
-            if s_path is None or t_path is None:
-                continue
-            pk = (norm_path_key(s_path), norm_path_key(t_path))
-            reused_list = existing_by_pair.get(pk)
-            if reused_list:
-                job = reused_list.pop(0)
-                job.source_path = s_path
-                job.target_path = t_path
-                if pk in self._pinned_pairs:
-                    job.pair_pinned = True
-                    job.pair_match_kind = PairMatchKind.MANUAL
-                    job.pair_confidence = 1.0
-                elif not job.pair_pinned:
-                    kind, conf = classify_file_pair(s_path, t_path)
-                    job.pair_match_kind = kind
-                    job.pair_confidence = conf
-                new_jobs.append(job)
-            else:
-                if pk in self._pinned_pairs:
-                    kind, conf, pinned = PairMatchKind.MANUAL, 1.0, True
-                else:
-                    kind, conf = classify_file_pair(s_path, t_path)
-                    pinned = False
-                new_jobs.append(
-                    BatchJob(
-                        source_path=s_path,
-                        target_path=t_path,
-                        pair_match_kind=kind,
-                        pair_confidence=conf,
-                        pair_pinned=pinned,
-                    )
-                )
-
-        if preserve_draft_job is not None and preserve_draft_job not in new_jobs:
-            new_jobs.append(preserve_draft_job)
-
-        self.jobs = new_jobs
-        self._sync_selection_after_jobs_change(cur_job)
-
-    def _add_files_to_slots(
-        self,
-        role: str,
-        paths: list[Path],
-        *,
-        drop_slot: int = -1,
-    ) -> int:
-        own_slots = self._slots_for_role(role)
-        existing_files = [p for p in own_slots if p is not None]
+    def _add_files_to_pool(self, role: str, paths: list[Path]) -> int:
+        existing_files = self.source_files if role == "source" else self.target_files
         added, dups, unsup = collect_dropped_files(
             paths,
             role=role,  # type: ignore[arg-type]
@@ -1092,48 +1025,29 @@ class MainWindow(QMainWindow):
             existing=existing_files,
         )
         if added:
-            self._normalize_slots()
-            if (
-                len(added) == 1
-                and 0 <= drop_slot < len(own_slots)
-                and own_slots[drop_slot] is None
-            ):
-                own_slots[drop_slot] = added[0]
-            else:
-                last_used = -1
-                for idx in range(len(own_slots) - 1, -1, -1):
-                    if own_slots[idx] is not None:
-                        last_used = idx
-                        break
-                insert_pos = last_used + 1
-                for offset, file_path in enumerate(added):
-                    pos = insert_pos + offset
-                    if pos < len(own_slots):
-                        own_slots[pos] = file_path
-                    else:
-                        own_slots.append(file_path)
-
+            pool = self._pool_for_role(role)
+            pool.extend(added)
             if role == "source":
                 self.settings.last_source_dir = str(added[-1].parent)
             else:
                 self.settings.last_target_dir = str(added[-1].parent)
-            self._sync_jobs_from_slots()
+            self._refresh_all_file_views()
 
         self._report_add_summary(role, len(added), dups, unsup)
         return len(added)
 
-    def add_source_files(self, paths: list[Path], *, drop_slot: int = -1) -> int:
-        """Add dropped or browsed files/folders to Source Files without auto-reordering."""
-        return self._add_files_to_slots("source", paths, drop_slot=drop_slot)
+    def add_source_files(self, paths: list[Path]) -> int:
+        """Add dropped or browsed files/folders to the Unpaired Sources pool."""
+        return self._add_files_to_pool("source", paths)
 
-    def add_target_files(self, paths: list[Path], *, drop_slot: int = -1) -> int:
-        """Add dropped or browsed files/folders to Target Files without auto-reordering."""
-        return self._add_files_to_slots("target", paths, drop_slot=drop_slot)
+    def add_target_files(self, paths: list[Path]) -> int:
+        """Add dropped or browsed files/folders to the Unpaired Targets pool."""
+        return self._add_files_to_pool("target", paths)
 
     def _report_add_summary(self, role: str, added: int, dups: int, unsup: int) -> None:
         parts: list[str] = []
         if added:
-            parts.append(f"Added {added} {role} file(s)")
+            parts.append(f"Added {added} unpaired {role} file(s)")
         else:
             parts.append(f"No new {role} files added")
         skipped: list[str] = []
@@ -1143,7 +1057,11 @@ class MainWindow(QMainWindow):
             skipped.append(f"{unsup} unsupported")
         if skipped:
             parts.append(f"skipped {', '.join(skipped)}")
-        parts.append(f"{len(self.jobs)} pair(s) aligned")
+        parts.append(
+            f"{len(self.unpaired_sources)} unpaired source(s), "
+            f"{len(self.unpaired_targets)} unpaired target(s), "
+            f"{len(self.jobs)} paired"
+        )
         self.statusBar().showMessage(" — ".join(parts))
 
     def _browse_add_source_files(self) -> None:
@@ -1177,51 +1095,50 @@ class MainWindow(QMainWindow):
         if folder:
             self.add_target_files([Path(folder)])
 
-    def _remove_selected_slots_as_blanks(self, role: str) -> None:
-        """Replace selected Source or Target slots with blank slots so other pairs stay aligned."""
+    def _remove_selected_pool_files(self, role: str) -> None:
+        """Remove selected file(s) from the Unpaired Sources or Unpaired Targets pool."""
         table = self.source_pool_table if role == "source" else self.target_pool_table
-        slots = self._slots_for_role(role)
-        selected_indices = table.selected_slot_indices()
+        pool = self._pool_for_role(role)
+        selected_indices = sorted(
+            {i for i in table.selected_pool_indices() if 0 <= i < len(pool)},
+            reverse=True,
+        )
         if not selected_indices:
             return
-        removed_count = 0
         for idx in selected_indices:
-            if 0 <= idx < len(slots) and slots[idx] is not None:
-                slots[idx] = None
-                removed_count += 1
-        self._sync_jobs_from_slots()
-        if removed_count:
-            self.statusBar().showMessage(
-                f"Removed {removed_count} {role} file(s) (replaced with blank slot(s))."
-            )
+            pool.pop(idx)
+        self._refresh_all_file_views()
+        self.statusBar().showMessage(
+            f"Removed {len(selected_indices)} unpaired {role} file(s)."
+        )
 
     def _remove_selected_source_files(self) -> None:
-        self._remove_selected_slots_as_blanks("source")
+        self._remove_selected_pool_files("source")
 
     def _remove_selected_target_files(self) -> None:
-        self._remove_selected_slots_as_blanks("target")
+        self._remove_selected_pool_files("target")
 
     def _clear_source_files(self) -> None:
-        if not self.source_files:
+        if not self.unpaired_sources:
             return
-        self.source_slots = [None] * len(self.source_slots)
-        self._sync_jobs_from_slots()
-        self.statusBar().showMessage("Cleared Source Files.")
+        self.unpaired_sources.clear()
+        self._refresh_all_file_views()
+        self.statusBar().showMessage("Cleared Unpaired Sources.")
 
     def _clear_target_files(self) -> None:
-        if not self.target_files:
+        if not self.unpaired_targets:
             return
-        self.target_slots = [None] * len(self.target_slots)
-        self._sync_jobs_from_slots()
-        self.statusBar().showMessage("Cleared Target Files.")
+        self.unpaired_targets.clear()
+        self._refresh_all_file_views()
+        self.statusBar().showMessage("Cleared Unpaired Targets.")
 
-    def _select_pool_slots(self, role: str, slot_indices: list[int]) -> None:
+    def _select_pool_indices(self, role: str, pool_indices: list[int]) -> None:
         table = self.source_pool_table if role == "source" else self.target_pool_table
-        wanted = set(slot_indices)
+        wanted = set(pool_indices)
         table.blockSignals(True)
         table.clearSelection()
         for r in range(table.rowCount()):
-            if table.slot_index_for_row(r) in wanted:
+            if table.pool_index_for_row(r) in wanted:
                 table.selectionModel().select(
                     table.model().index(r, 0),
                     QItemSelectionModel.SelectionFlag.Select
@@ -1230,40 +1147,36 @@ class MainWindow(QMainWindow):
         table.blockSignals(False)
         self._update_pairing_buttons()
 
-    def _reorder_slots(self, role: str, slot_indices: list[int], insert_before: int) -> None:
-        """Reorder slots within a single box (Source or Target), updating 1-to-1 pairings."""
-        self._normalize_slots()
-        own_slots = self._slots_for_role(role)
-        valid = sorted({i for i in slot_indices if 0 <= i < len(own_slots)})
+    def _reorder_pool(self, role: str, pool_indices: list[int], insert_before: int) -> None:
+        """Reorder items within an unpaired pool (Source or Target)."""
+        pool = self._pool_for_role(role)
+        valid = sorted({i for i in pool_indices if 0 <= i < len(pool)})
         if not valid:
             return
 
-        moving = [own_slots[i] for i in valid]
+        moving = [pool[i] for i in valid]
         count_before = sum(1 for i in valid if i < insert_before)
-        remaining = [val for idx, val in enumerate(own_slots) if idx not in set(valid)]
+        remaining = [val for idx, val in enumerate(pool) if idx not in set(valid)]
         target_pos = max(0, min(len(remaining), insert_before - count_before))
-        new_slots = remaining[:target_pos] + moving + remaining[target_pos:]
+        new_pool = remaining[:target_pos] + moving + remaining[target_pos:]
 
         if role == "source":
-            self.source_slots = new_slots
+            self.unpaired_sources = new_pool
         else:
-            self.target_slots = new_slots
+            self.unpaired_targets = new_pool
 
-        self._sync_jobs_from_slots()
+        self._refresh_pool_tables()
         new_selected = list(range(target_pos, target_pos + len(moving)))
-        self._select_pool_slots(role, new_selected)
-        self.statusBar().showMessage(
-            f"Reordered {len(moving)} {role} row(s) — {len(self.jobs)} pair(s) aligned."
-        )
+        self._select_pool_indices(role, new_selected)
+        self.statusBar().showMessage(f"Reordered {len(moving)} unpaired {role} file(s).")
 
-    def _move_selected_slots(self, role: str, delta: int) -> None:
-        """Nudge selected rows up (delta=-1) or down (delta=+1) within one box."""
+    def _move_selected_pool_items(self, role: str, delta: int) -> None:
+        """Nudge selected rows up (delta=-1) or down (delta=+1) within an unpaired pool."""
         if delta == 0:
             return
-        self._normalize_slots()
         table = self.source_pool_table if role == "source" else self.target_pool_table
-        own_slots = self._slots_for_role(role)
-        selected = sorted({i for i in table.selected_slot_indices() if 0 <= i < len(own_slots)})
+        pool = self._pool_for_role(role)
+        selected = sorted({i for i in table.selected_pool_indices() if 0 <= i < len(pool)})
         if not selected:
             return
 
@@ -1271,107 +1184,89 @@ class MainWindow(QMainWindow):
             if selected[0] == 0:
                 return
             for i in selected:
-                own_slots[i - 1], own_slots[i] = own_slots[i], own_slots[i - 1]
+                pool[i - 1], pool[i] = pool[i], pool[i - 1]
             new_sel = [i - 1 for i in selected]
         else:
-            if selected[-1] >= len(own_slots) - 1:
-                own_slots.append(None)
+            if selected[-1] >= len(pool) - 1:
+                return
             for i in reversed(selected):
-                own_slots[i + 1], own_slots[i] = own_slots[i], own_slots[i + 1]
+                pool[i + 1], pool[i] = pool[i], pool[i + 1]
             new_sel = [i + 1 for i in selected]
 
-        self._sync_jobs_from_slots()
-        self._select_pool_slots(role, new_sel)
+        self._refresh_pool_tables()
+        self._select_pool_indices(role, new_sel)
 
-    def _insert_blank_slot(self, role: str, at_slot: int) -> None:
-        self._normalize_slots()
-        own_slots = self._slots_for_role(role)
-        pos = max(0, min(len(own_slots), at_slot))
-        own_slots.insert(pos, None)
-        self._sync_jobs_from_slots()
-        self.statusBar().showMessage(f"Inserted blank slot in {role} at row {pos + 1}.")
-
-    def _delete_slots_shift_up(self, role: str, slot_indices: list[int]) -> None:
-        self._normalize_slots()
-        own_slots = self._slots_for_role(role)
-        to_remove = sorted({i for i in slot_indices if 0 <= i < len(own_slots)}, reverse=True)
-        if not to_remove:
+    def _on_cross_box_drop(self, dragged_role: str, dragged_idx: int, target_idx: int) -> None:
+        """Pair a file dragged from one unpaired pool onto a file in the opposite pool."""
+        own_pool = self._pool_for_role(dragged_role)
+        other_role = "target" if dragged_role == "source" else "source"
+        other_pool = self._pool_for_role(other_role)
+        if not (0 <= dragged_idx < len(own_pool)) or not (0 <= target_idx < len(other_pool)):
             return
-        for idx in to_remove:
-            own_slots.pop(idx)
-        self._sync_jobs_from_slots()
-        self.statusBar().showMessage(
-            f"Deleted {len(to_remove)} {role} slot(s) and shifted rows up."
-        )
-
-    def _compact_blank_slots(self, role: str) -> None:
-        own_slots = self._slots_for_role(role)
-        compacted: list[Path | None] = [p for p in own_slots if p is not None]
-        if role == "source":
-            self.source_slots = compacted
+        dragged_path = own_pool[dragged_idx]
+        target_path = other_pool[target_idx]
+        if dragged_role == "source":
+            self.link_files(dragged_path, target_path)
         else:
-            self.target_slots = compacted
-        self._sync_jobs_from_slots()
-        self.statusBar().showMessage(f"Compacted blank gaps in {role} files.")
-
-    def _on_cross_box_drop(self, dragged_role: str, dragged_slot: int, target_slot: int) -> None:
-        """Align a file dragged from one box onto a specific row of the opposite box."""
-        self._normalize_slots()
-        own_slots = self._slots_for_role(dragged_role)
-        other_slots = self._slots_for_role("target" if dragged_role == "source" else "source")
-        if not (0 <= dragged_slot < len(own_slots)) or own_slots[dragged_slot] is None:
-            return
-        if target_slot < 0:
-            return
-        while len(own_slots) <= target_slot:
-            own_slots.append(None)
-        while len(other_slots) <= target_slot:
-            other_slots.append(None)
-
-        if dragged_slot != target_slot:
-            own_slots[dragged_slot], own_slots[target_slot] = (
-                own_slots[target_slot],
-                own_slots[dragged_slot],
-            )
-
-        s_path = self.source_slots[target_slot]
-        t_path = self.target_slots[target_slot]
-        if s_path is not None and t_path is not None:
-            self._pinned_pairs.add((norm_path_key(s_path), norm_path_key(t_path)))
-        self._sync_jobs_from_slots()
-        self._select_pool_slots(dragged_role, [target_slot])
-        if s_path is not None and t_path is not None:
-            self.statusBar().showMessage(
-                f"Aligned & pinned row {target_slot + 1}: {s_path.name} ↔ {t_path.name}"
-            )
+            self.link_files(target_path, dragged_path)
 
     def _run_auto_pair_button(self) -> None:
         count = self._run_auto_pair()
-        self.statusBar().showMessage(
-            f"Auto-Pair complete: {count} pair(s) aligned (unmatched files placed in separate rows)."
-        )
+        if count:
+            self.statusBar().showMessage(
+                f"Auto-Pair matched {count} pair(s) "
+                f"({len(self.unpaired_sources)} unpaired source, "
+                f"{len(self.unpaired_targets)} unpaired target remaining)."
+            )
+        else:
+            self.statusBar().showMessage(
+                "Auto-Pair found no matching filenames among the remaining unpaired files."
+            )
 
     def _run_auto_pair(self) -> int:
-        cur_job = self._current_job()
-        complete_jobs = [
-            j for j in self.jobs if j.source_path is not None and j.target_path is not None
-        ]
-        for j in complete_jobs:
-            if j.source_path is not None and j.target_path is not None:
-                pk = (norm_path_key(j.source_path), norm_path_key(j.target_path))
-                if pk in self._pinned_pairs:
-                    j.pair_pinned = True
-
-        new_src, new_tgt, paired_jobs = build_auto_paired_slots(
-            self.source_slots,
-            self.target_slots,
-            existing_jobs=complete_jobs,
+        if not self.unpaired_sources or not self.unpaired_targets:
+            return 0
+        start_idx = len(self.jobs)
+        new_jobs, rem_src, rem_tgt = auto_pair_pools(
+            self.unpaired_sources,
+            self.unpaired_targets,
         )
-        self.source_slots = new_src
-        self.target_slots = new_tgt
-        self.jobs = paired_jobs
-        self._sync_selection_after_jobs_change(cur_job)
-        return len(paired_jobs)
+        if not new_jobs:
+            return 0
+        self.unpaired_sources = rem_src
+        self.unpaired_targets = rem_tgt
+        self.jobs.extend(new_jobs)
+        self._refresh_all_file_views()
+        if self._current_job_index < 0:
+            self._select_job(start_idx)
+        return len(new_jobs)
+
+    def _run_pair_in_order_button(self) -> None:
+        count = self._run_pair_in_order()
+        if count:
+            self.statusBar().showMessage(
+                f"Paired {count} file(s) in order "
+                f"({len(self.unpaired_sources)} unpaired source, "
+                f"{len(self.unpaired_targets)} unpaired target remaining)."
+            )
+
+    def _run_pair_in_order(self) -> int:
+        if not self.unpaired_sources or not self.unpaired_targets:
+            return 0
+        start_idx = len(self.jobs)
+        new_jobs, rem_src, rem_tgt = pair_pools_in_order(
+            self.unpaired_sources,
+            self.unpaired_targets,
+        )
+        if not new_jobs:
+            return 0
+        self.unpaired_sources = rem_src
+        self.unpaired_targets = rem_tgt
+        self.jobs.extend(new_jobs)
+        self._refresh_all_file_views()
+        if self._current_job_index < 0:
+            self._select_job(start_idx)
+        return len(new_jobs)
 
     def _link_selected_pool_files(self) -> None:
         sel_src = self.source_pool_table.selected_paths()
@@ -1380,65 +1275,20 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "Link Selected",
-                "Select exactly 1 Source file and 1 Target file to align and pin them on the same row.",
+                "Select exactly 1 unpaired Source file and 1 unpaired Target file to pair them.",
             )
             return
         self.link_files(sel_src[0], sel_tgt[0])
 
     def link_files(self, source_path: Path, target_path: Path) -> BatchJob:
-        """Align ``source_path`` and ``target_path`` onto the same row and pin the pair."""
-        self._normalize_slots()
+        """Pair ``source_path`` and ``target_path``, moving them out of unpaired pools into the queue."""
         sk = norm_path_key(source_path)
         tk = norm_path_key(target_path)
 
-        src_idx = next(
-            (i for i, p in enumerate(self.source_slots) if p is not None and norm_path_key(p) == sk),
-            -1,
-        )
-        tgt_idx = next(
-            (i for i, p in enumerate(self.target_slots) if p is not None and norm_path_key(p) == tk),
-            -1,
-        )
+        self._remove_path_from_pool("source", source_path)
+        self._remove_path_from_pool("target", target_path)
 
-        if src_idx < 0 and tgt_idx < 0:
-            self.source_slots.append(source_path)
-            self.target_slots.append(target_path)
-            row_idx = len(self.source_slots) - 1
-        elif src_idx >= 0 and tgt_idx < 0:
-            if self.target_slots[src_idx] is None:
-                self.target_slots[src_idx] = target_path
-                row_idx = src_idx
-            else:
-                # Move displaced target to a separate unpaired slot so it isn't lost
-                displaced = self.target_slots[src_idx]
-                self.target_slots[src_idx] = target_path
-                self.source_slots.append(None)
-                self.target_slots.append(displaced)
-                row_idx = src_idx
-        elif src_idx < 0 and tgt_idx >= 0:
-            if self.source_slots[tgt_idx] is None:
-                self.source_slots[tgt_idx] = source_path
-                row_idx = tgt_idx
-            else:
-                displaced = self.source_slots[tgt_idx]
-                self.source_slots[tgt_idx] = source_path
-                self.source_slots.append(displaced)
-                self.target_slots.append(None)
-                row_idx = tgt_idx
-        else:
-            # Both exist: swap target_slots[tgt_idx] into src_idx so both sit at row src_idx
-            if src_idx != tgt_idx:
-                self.target_slots[src_idx], self.target_slots[tgt_idx] = (
-                    self.target_slots[tgt_idx],
-                    self.target_slots[src_idx],
-                )
-            row_idx = src_idx
-
-        self._pinned_pairs.add((sk, tk))
-        self._sync_jobs_from_slots()
-
-        # Select the newly pinned job in queue
-        found_job: BatchJob | None = None
+        # Reuse existing identical pair if already in the queue
         for idx, job in enumerate(self.jobs):
             if (
                 job.source_path is not None
@@ -1446,92 +1296,118 @@ class MainWindow(QMainWindow):
                 and norm_path_key(job.source_path) == sk
                 and norm_path_key(job.target_path) == tk
             ):
-                found_job = job
+                job.pair_pinned = True
+                job.pair_match_kind = PairMatchKind.MANUAL
+                job.pair_confidence = 1.0
+                self._refresh_all_file_views()
                 self._select_job(idx)
-                break
-        self._select_pool_slots("source", [row_idx])
-        self._select_pool_slots("target", [row_idx])
-        self.statusBar().showMessage(
-            f"Linked & pinned row {row_idx + 1}: {source_path.name} ↔ {target_path.name}"
-        )
-        assert found_job is not None
-        return found_job
+                self.statusBar().showMessage(
+                    f"Linked & pinned: {source_path.name} ↔ {target_path.name}"
+                )
+                return job
 
-    def _unlink_slot_indices(self, slot_indices: list[int]) -> int:
-        """Separate paired slot(s) ``(S, T)`` into ``(S, None)`` and ``(None, T)`` keeping both files."""
-        self._normalize_slots()
-        unlinked = 0
-        appended_targets: list[Path] = []
-        for idx in sorted({i for i in slot_indices if 0 <= i < len(self.source_slots)}):
-            s_path = self.source_slots[idx]
-            t_path = self.target_slots[idx]
-            if s_path is not None and t_path is not None:
-                self._pinned_pairs.discard((norm_path_key(s_path), norm_path_key(t_path)))
-                self.target_slots[idx] = None
-                appended_targets.append(t_path)
-                unlinked += 1
-        for t_path in appended_targets:
-            self.source_slots.append(None)
-            self.target_slots.append(t_path)
-        if unlinked:
-            self._sync_jobs_from_slots()
-        return unlinked
+        job = BatchJob(
+            source_path=source_path,
+            target_path=target_path,
+            pair_match_kind=PairMatchKind.MANUAL,
+            pair_confidence=1.0,
+            pair_pinned=True,
+        )
+        self.jobs.append(job)
+        new_idx = len(self.jobs) - 1
+        self._refresh_all_file_views()
+        self._select_job(new_idx)
+        self.statusBar().showMessage(
+            f"Linked & pinned: {source_path.name} ↔ {target_path.name}"
+        )
+        return job
 
     def _unlink_selected_queue_jobs(self) -> None:
+        """Move selected pair(s) from the queue back into Unpaired Sources and Unpaired Targets."""
         rows = self.queue_table.selected_row_indices()
         if not rows and 0 <= self._current_job_index < len(self.jobs):
             rows = [self._current_job_index]
         if not rows:
             return
-        slot_indices: list[int] = []
-        for r in rows:
+
+        cur_job = self._current_job()
+        existing_src_keys = {norm_path_key(p) for p in self.unpaired_sources}
+        existing_tgt_keys = {norm_path_key(p) for p in self.unpaired_targets}
+        unlinked_jobs: list[BatchJob] = []
+        for r in reversed(sorted(set(rows))):
             if 0 <= r < len(self.jobs):
-                slot_idx = self._find_slot_for_job(self.jobs[r])
-                if slot_idx >= 0:
-                    slot_indices.append(slot_idx)
-        count = self._unlink_slot_indices(slot_indices)
-        if count:
+                unlinked_jobs.append(self.jobs.pop(r))
+        unlinked_jobs.reverse()
+
+        for job in unlinked_jobs:
+            if job.source_path is not None:
+                sk = norm_path_key(job.source_path)
+                if sk not in existing_src_keys:
+                    existing_src_keys.add(sk)
+                    self.unpaired_sources.append(job.source_path)
+            if job.target_path is not None:
+                tk = norm_path_key(job.target_path)
+                if tk not in existing_tgt_keys:
+                    existing_tgt_keys.add(tk)
+                    self.unpaired_targets.append(job.target_path)
+
+        if unlinked_jobs:
+            self._sync_selection_after_jobs_change(cur_job)
             self.statusBar().showMessage(
-                f"Unlinked {count} pair(s) (files kept in separate unpaired slots)."
+                f"Unlinked {len(unlinked_jobs)} pair(s) back to Unpaired Sources and Targets."
             )
 
-    def _find_slot_for_job(self, job: BatchJob) -> int:
-        if job.source_path is None or job.target_path is None:
-            return -1
-        sk = norm_path_key(job.source_path)
-        tk = norm_path_key(job.target_path)
-        for idx, (s, t) in enumerate(zip(self.source_slots, self.target_slots)):
-            if s is not None and t is not None and norm_path_key(s) == sk and norm_path_key(t) == tk:
-                return idx
-        return -1
-
     def _swap_source_and_target_pools(self) -> None:
-        if not self.source_slots and not self.target_slots:
+        if not self.unpaired_sources and not self.unpaired_targets and not self.jobs:
             return
-        self._normalize_slots()
-        new_sources: list[Path | None] = []
-        new_targets: list[Path | None] = []
+        cur_job = self._current_job()
         kept_bundles = 0
-        for s_path, t_path in zip(self.source_slots, self.target_slots):
-            if s_path is not None and not is_supported_target_file(s_path):
-                # Portable bundles can only stay in Source
-                kept_bundles += 1
-                new_sources.append(s_path)
-                new_targets.append(None)
-                if t_path is not None:
-                    new_sources.append(t_path)
-                    new_targets.append(None)
-            else:
-                new_sources.append(t_path)
-                new_targets.append(s_path)
 
-        self.source_slots = new_sources
-        self.target_slots = new_targets
-        self._pinned_pairs.clear()
-        self._sync_jobs_from_slots()
+        # 1. Swap unpaired pools (portable bundles stay in Source)
+        new_unpaired_sources: list[Path] = list(self.unpaired_targets)
+        new_unpaired_targets: list[Path] = []
+        for s_path in self.unpaired_sources:
+            if not is_supported_target_file(s_path):
+                kept_bundles += 1
+                new_unpaired_sources.append(s_path)
+            else:
+                new_unpaired_targets.append(s_path)
+
+        # 2. Swap paired jobs (if source is a bundle, keep both files in Unpaired Sources)
+        new_jobs: list[BatchJob] = []
+        for job in self.jobs:
+            s_path = job.source_path
+            t_path = job.target_path
+            if s_path is not None and not is_supported_target_file(s_path):
+                kept_bundles += 1
+                new_unpaired_sources.append(s_path)
+                if t_path is not None:
+                    new_unpaired_sources.append(t_path)
+            else:
+                job.source_path = t_path
+                job.target_path = s_path
+                job.mapping = None
+                job.status = BatchJobStatus.PENDING
+                job.report = None
+                job.error = ""
+                if job.source_path is not None and job.target_path is not None:
+                    kind, conf = classify_file_pair(job.source_path, job.target_path)
+                    job.pair_match_kind = kind
+                    job.pair_confidence = conf
+                    job.pair_pinned = False
+                new_jobs.append(job)
+
+        self.unpaired_sources = new_unpaired_sources
+        self.unpaired_targets = new_unpaired_targets
+        self.jobs = new_jobs
+        self._sync_selection_after_jobs_change(cur_job)
+        if cur_job is not None and cur_job in self.jobs:
+            self._select_job(self.jobs.index(cur_job))
         note = f" ({kept_bundles} bundle(s) kept in Source)" if kept_bundles else ""
         self.statusBar().showMessage(
-            f"Swapped Source ↔ Target boxes{note} — {len(self.jobs)} pair(s) aligned."
+            f"Swapped Source ↔ Target{note} — {len(self.jobs)} paired, "
+            f"{len(self.unpaired_sources)} unpaired source, "
+            f"{len(self.unpaired_targets)} unpaired target."
         )
 
     def _sync_selection_after_jobs_change(self, previous_job: BatchJob | None) -> None:
@@ -1552,148 +1428,56 @@ class MainWindow(QMainWindow):
         self._refresh_queue_table()
         self._update_pairing_buttons()
 
-    def _job_for_slot(self, slot_idx: int) -> BatchJob | None:
-        if not (0 <= slot_idx < len(self.source_slots)):
-            return None
-        s = self.source_slots[slot_idx]
-        t = self.target_slots[slot_idx]
-        if s is None or t is None:
-            return None
-        sk, tk = norm_path_key(s), norm_path_key(t)
-        for job in self.jobs:
-            if (
-                job.source_path is not None
-                and job.target_path is not None
-                and norm_path_key(job.source_path) == sk
-                and norm_path_key(job.target_path) == tk
-            ):
-                return job
-        return None
-
     def _refresh_pool_tables(self) -> None:
-        self._normalize_slots()
         query = self.filter_edit.text().strip().lower()
-        unpaired_only = self.chk_unpaired_only.isChecked()
-        filtering_active = bool(query or unpaired_only)
+        filtering_active = bool(query)
 
         self.source_pool_table.set_reorder_enabled(not filtering_active)
         self.target_pool_table.set_reorder_enabled(not filtering_active)
 
-        # Keep identical row indices between Source and Target boxes even when filtering!
-        visible_slots: list[int] = []
-        for idx, (s_path, t_path) in enumerate(zip(self.source_slots, self.target_slots)):
-            is_paired = s_path is not None and t_path is not None
-            if unpaired_only and is_paired:
-                continue
-            if query:
-                hay = f"{s_path or ''} {t_path or ''}".lower()
-                if query not in hay:
-                    continue
-            visible_slots.append(idx)
+        self._populate_pool_table(self.source_pool_table, "source", query)
+        self._populate_pool_table(self.target_pool_table, "target", query)
 
-        self._populate_slot_table(
-            self.source_pool_table,
-            "source",
-            visible_slots,
-        )
-        self._populate_slot_table(
-            self.target_pool_table,
-            "target",
-            visible_slots,
-        )
+        self.source_box.setTitle(f"Unpaired Sources ({len(self.unpaired_sources)})")
+        self.target_box.setTitle(f"Unpaired Targets ({len(self.unpaired_targets)})")
 
-        src_count = len(self.source_files)
-        tgt_count = len(self.target_files)
-        src_unpaired = sum(
-            1 for s, t in zip(self.source_slots, self.target_slots) if s is not None and t is None
-        )
-        tgt_unpaired = sum(
-            1 for s, t in zip(self.source_slots, self.target_slots) if t is not None and s is None
-        )
-        self.source_box.setTitle(
-            f"Source Files ({src_count}"
-            + (f", {src_unpaired} unpaired)" if src_unpaired else ")")
-        )
-        self.target_box.setTitle(
-            f"Target Files ({tgt_count}"
-            + (f", {tgt_unpaired} unpaired)" if tgt_unpaired else ")")
-        )
-
-    def _populate_slot_table(
+    def _populate_pool_table(
         self,
         table: FilePoolTable,
         role: str,
-        visible_slots: list[int],
+        query: str,
     ) -> None:
-        prev_selected_slots = set(table.selected_slot_indices())
-        own_slots = self.source_slots if role == "source" else self.target_slots
-        other_slots = self.target_slots if role == "source" else self.source_slots
+        prev_selected_paths = {norm_path_key(p) for p in table.selected_paths()}
+        pool = self._pool_for_role(role)
 
-        italic_font = QFont(table.font())
-        italic_font.setItalic(True)
+        visible_indices = [
+            idx
+            for idx, p in enumerate(pool)
+            if not query or query in str(p).lower()
+        ]
 
         table.blockSignals(True)
-        table.setRowCount(len(visible_slots))
+        table.setRowCount(len(visible_indices))
         v_labels: list[str] = []
 
-        for table_row, slot_idx in enumerate(visible_slots):
-            v_labels.append(str(slot_idx + 1))
-            own_path = own_slots[slot_idx]
-            other_path = other_slots[slot_idx]
+        for table_row, pool_idx in enumerate(visible_indices):
+            v_labels.append(str(pool_idx + 1))
+            file_path = pool[pool_idx]
 
-            if own_path is None:
-                name_item = QTableWidgetItem("(blank slot)")
-                name_item.setFont(italic_font)
-                name_item.setForeground(QColor(150, 150, 150))
-                name_item.setData(Qt.ItemDataRole.UserRole, "")
-                name_item.setData(SLOT_INDEX_ROLE, slot_idx)
-                name_item.setToolTip(
-                    f"Blank {role} slot (row {slot_idx + 1}). Drop a file here or drag a row into this slot."
-                )
+            name_item = QTableWidgetItem(file_path.name)
+            name_item.setData(Qt.ItemDataRole.UserRole, str(file_path))
+            name_item.setData(POOL_INDEX_ROLE, pool_idx)
+            name_item.setToolTip(str(file_path))
 
-                match_item = QTableWidgetItem("—")
-                match_item.setForeground(QColor(160, 160, 160))
-                match_item.setToolTip("Empty slot")
-            else:
-                name_item = QTableWidgetItem(own_path.name)
-                name_item.setData(Qt.ItemDataRole.UserRole, str(own_path))
-                name_item.setData(SLOT_INDEX_ROLE, slot_idx)
-                name_item.setToolTip(str(own_path))
-
-                if other_path is not None:
-                    job = self._job_for_slot(slot_idx)
-                    if job is not None:
-                        status_text = job.pair_match_summary()
-                        color = _MATCH_KIND_COLORS.get(job.pair_match_kind)
-                    else:
-                        kind, conf = classify_file_pair(
-                            own_path if role == "source" else other_path,
-                            other_path if role == "source" else own_path,
-                        )
-                        status_text = (
-                            f"Fuzzy ({int(round(conf * 100))}%)"
-                            if kind == PairMatchKind.FUZZY
-                            else kind.value.title()
-                        )
-                        color = _MATCH_KIND_COLORS.get(kind)
-                    status_tip = f"Row {slot_idx + 1} paired with:\n{other_path}"
-                else:
-                    status_text = "Unpaired"
-                    color = _MATCH_KIND_COLORS[PairMatchKind.UNPAIRED]
-                    status_tip = (
-                        f"Row {slot_idx + 1} has no file on the opposite side. "
-                        "Drag a row here, drop a file into the opposite blank slot, or click Auto-Pair."
-                    )
-
-                match_item = QTableWidgetItem(status_text)
-                if color is not None:
-                    match_item.setForeground(color)
-                match_item.setToolTip(status_tip)
+            folder_name = file_path.parent.name or str(file_path.parent)
+            folder_item = QTableWidgetItem(folder_name)
+            folder_item.setForeground(QColor(120, 120, 120))
+            folder_item.setToolTip(str(file_path.parent))
 
             table.setItem(table_row, 0, name_item)
-            table.setItem(table_row, 1, match_item)
+            table.setItem(table_row, 1, folder_item)
 
-            if slot_idx in prev_selected_slots:
+            if norm_path_key(file_path) in prev_selected_paths:
                 table.selectionModel().select(
                     table.model().index(table_row, 0),
                     QItemSelectionModel.SelectionFlag.Select
@@ -1703,13 +1487,6 @@ class MainWindow(QMainWindow):
         table.setVerticalHeaderLabels(v_labels)
         table.blockSignals(False)
 
-    def _jump_to_pool_job(self, role: str, row: int) -> None:
-        table = self.source_pool_table if role == "source" else self.target_pool_table
-        slot_idx = table.slot_index_for_row(row)
-        job = self._job_for_slot(slot_idx)
-        if job is not None and job in self.jobs:
-            self._select_job(self.jobs.index(job))
-
     def _apply_filters(self) -> None:
         self._refresh_pool_tables()
         self._apply_queue_row_filter_only()
@@ -1717,30 +1494,33 @@ class MainWindow(QMainWindow):
 
     def _update_pairing_buttons(self) -> None:
         busy = self._active_batch_worker is not None
-        filtering = bool(self.filter_edit.text().strip() or self.chk_unpaired_only.isChecked())
+        filtering = bool(self.filter_edit.text().strip())
         sel_src_paths = self.source_pool_table.selected_paths()
         sel_tgt_paths = self.target_pool_table.selected_paths()
-        sel_src_slots = self.source_pool_table.selected_slot_indices()
-        sel_tgt_slots = self.target_pool_table.selected_slot_indices()
+        sel_src_indices = self.source_pool_table.selected_pool_indices()
+        sel_tgt_indices = self.target_pool_table.selected_pool_indices()
         sel_queue = self.queue_table.selected_row_indices()
 
         self.btn_remove_src.setEnabled(not busy and bool(sel_src_paths))
-        self.btn_clear_src.setEnabled(not busy and bool(self.source_files))
-        self.btn_src_up.setEnabled(not busy and not filtering and bool(sel_src_slots))
-        self.btn_src_down.setEnabled(not busy and not filtering and bool(sel_src_slots))
+        self.btn_clear_src.setEnabled(not busy and bool(self.unpaired_sources))
+        self.btn_src_up.setEnabled(not busy and not filtering and bool(sel_src_indices))
+        self.btn_src_down.setEnabled(not busy and not filtering and bool(sel_src_indices))
 
         self.btn_remove_tgt.setEnabled(not busy and bool(sel_tgt_paths))
-        self.btn_clear_tgt.setEnabled(not busy and bool(self.target_files))
-        self.btn_tgt_up.setEnabled(not busy and not filtering and bool(sel_tgt_slots))
-        self.btn_tgt_down.setEnabled(not busy and not filtering and bool(sel_tgt_slots))
+        self.btn_clear_tgt.setEnabled(not busy and bool(self.unpaired_targets))
+        self.btn_tgt_up.setEnabled(not busy and not filtering and bool(sel_tgt_indices))
+        self.btn_tgt_down.setEnabled(not busy and not filtering and bool(sel_tgt_indices))
 
-        self.btn_auto_pair.setEnabled(not busy and bool(self.source_files) and bool(self.target_files))
+        has_both_unpaired = bool(self.unpaired_sources) and bool(self.unpaired_targets)
+        self.btn_auto_pair.setEnabled(not busy and has_both_unpaired)
+        self.btn_pair_in_order.setEnabled(not busy and has_both_unpaired)
         self.btn_link_selected.setEnabled(
             not busy and len(sel_src_paths) == 1 and len(sel_tgt_paths) == 1
         )
         self.btn_unlink_selected.setEnabled(not busy and bool(sel_queue))
         self.btn_swap_pools.setEnabled(
-            not busy and (bool(self.source_files) or bool(self.target_files))
+            not busy
+            and (bool(self.unpaired_sources) or bool(self.unpaired_targets) or bool(self.jobs))
         )
         self.btn_remove_job.setEnabled(not busy and bool(sel_queue))
         self.btn_check_selected.setEnabled(not busy and bool(sel_queue))
@@ -1773,15 +1553,14 @@ class MainWindow(QMainWindow):
         row = table.rowAt(pos.y())
         if row >= 0 and row not in table.selected_row_indices():
             table.selectRow(row)
-        selected_slots = table.selected_slot_indices()
-        if not selected_slots:
-            return
         selected_paths = table.selected_paths()
+        if not selected_paths:
+            return
 
         menu = QMenu(self)
         other_table = self.target_pool_table if role == "source" else self.source_pool_table
-        other_files = self.target_files if role == "source" else self.source_files
-        filtering = bool(self.filter_edit.text().strip() or self.chk_unpaired_only.isChecked())
+        other_files = self.unpaired_targets if role == "source" else self.unpaired_sources
+        filtering = bool(self.filter_edit.text().strip())
 
         if len(selected_paths) == 1:
             own_path = selected_paths[0]
@@ -1805,39 +1584,21 @@ class MainWindow(QMainWindow):
                         )
                     )
 
-        has_paired = any(
-            0 <= idx < len(self.source_slots)
-            and self.source_slots[idx] is not None
-            and self.target_slots[idx] is not None
-            for idx in selected_slots
-        )
-        if has_paired:
-            act_unlink = menu.addAction("Unlink Pair(s)")
-            act_unlink.triggered.connect(lambda: self._unlink_slot_indices(selected_slots))
-
         if not filtering:
             menu.addSeparator()
             act_up = menu.addAction("Move Up (Alt+Up)")
-            act_up.triggered.connect(lambda: self._move_selected_slots(role, -1))
+            act_up.triggered.connect(lambda: self._move_selected_pool_items(role, -1))
             act_down = menu.addAction("Move Down (Alt+Down)")
-            act_down.triggered.connect(lambda: self._move_selected_slots(role, 1))
-            act_ins = menu.addAction("Insert Blank Slot Above")
-            act_ins.triggered.connect(lambda: self._insert_blank_slot(role, selected_slots[0]))
-            act_shift = menu.addAction(f"Delete Slot(s) & Shift Up ({len(selected_slots)})")
-            act_shift.triggered.connect(lambda: self._delete_slots_shift_up(role, selected_slots))
-            if any(p is None for p in self._slots_for_role(role)):
-                act_compact = menu.addAction("Compact (Remove Blank Gaps)")
-                act_compact.triggered.connect(lambda: self._compact_blank_slots(role))
+            act_down.triggered.connect(lambda: self._move_selected_pool_items(role, 1))
 
         if len(selected_paths) == 1:
             menu.addSeparator()
             act_reveal = menu.addAction("Reveal in Explorer")
             act_reveal.triggered.connect(lambda: self._reveal_in_explorer(selected_paths[0]))
 
-        if selected_paths:
-            menu.addSeparator()
-            act_rem = menu.addAction(f"Remove File(s) — Leave Blank Slot ({len(selected_paths)})")
-            act_rem.triggered.connect(lambda: self._remove_selected_slots_as_blanks(role))
+        menu.addSeparator()
+        act_rem = menu.addAction(f"Remove File(s) ({len(selected_paths)})")
+        act_rem.triggered.connect(lambda: self._remove_selected_pool_files(role))
 
         menu.exec(table.viewport().mapToGlobal(pos))
 
@@ -1897,13 +1658,10 @@ class MainWindow(QMainWindow):
                 job = self.jobs[r]
                 job.pair_pinned = pinned
                 if job.source_path is not None and job.target_path is not None:
-                    pk = (norm_path_key(job.source_path), norm_path_key(job.target_path))
                     if pinned:
-                        self._pinned_pairs.add(pk)
                         job.pair_match_kind = PairMatchKind.MANUAL
                         job.pair_confidence = 1.0
                     else:
-                        self._pinned_pairs.discard(pk)
                         kind, conf = classify_file_pair(job.source_path, job.target_path)
                         job.pair_match_kind = kind
                         job.pair_confidence = conf
@@ -1987,12 +1745,9 @@ class MainWindow(QMainWindow):
 
     def _apply_queue_row_filter_only(self) -> None:
         query = self.filter_edit.text().strip().lower()
-        unpaired_only = self.chk_unpaired_only.isChecked()
         for row, job in enumerate(self.jobs):
             hidden = False
-            if unpaired_only and job.source_path is not None and job.target_path is not None:
-                hidden = True
-            elif query:
+            if query:
                 src_s = str(job.source_path or "").lower()
                 tgt_s = str(job.target_path or "").lower()
                 match_s = job.pair_match_summary().lower()
@@ -2227,20 +1982,15 @@ class MainWindow(QMainWindow):
     def add_folder_pair_scan(self, scan: FolderPairScan) -> tuple[int, int, int]:
         """Load all discovered source and target files from a folder pair scan.
 
-        Matched pairs are appended as aligned rows (preserving their output path and
-        mapping settings), followed by unpaired source files as ``(src, None)`` rows
-        and unpaired target PDFs as ``(None, tgt)`` rows. Existing paths are
-        deduplicated so files are never added twice.
+        Matched pairs are added directly to the Paired Transfer Queue (preserving
+        their output path and mapping settings), while unpaired files are added
+        to Unpaired Sources and Unpaired Targets. Existing paths are deduplicated
+        so files are never added twice.
 
         Returns ``(added_sources, added_targets, added_pairs)``.
         """
-        self._normalize_slots()
-        existing_src = {
-            norm_path_key(p) for p in self.source_slots if p is not None
-        }
-        existing_tgt = {
-            norm_path_key(p) for p in self.target_slots if p is not None
-        }
+        existing_src = {norm_path_key(p) for p in self.source_files}
+        existing_tgt = {norm_path_key(p) for p in self.target_files}
 
         start_job_idx = len(self.jobs)
         added_sources = 0
@@ -2259,10 +2009,6 @@ class MainWindow(QMainWindow):
             if src_new and tgt_new:
                 existing_src.add(sk)
                 existing_tgt.add(tk)
-                self.source_slots.append(job.source_path)
-                self.target_slots.append(job.target_path)
-                if job.pair_pinned:
-                    self._pinned_pairs.add((sk, tk))
                 self.jobs.append(job)
                 added_sources += 1
                 added_targets += 1
@@ -2277,8 +2023,7 @@ class MainWindow(QMainWindow):
             if sk in existing_src:
                 continue
             existing_src.add(sk)
-            self.source_slots.append(src_path)
-            self.target_slots.append(None)
+            self.unpaired_sources.append(src_path)
             added_sources += 1
 
         for tgt_path in [*extra_unpaired_tgt, *scan.unpaired_targets]:
@@ -2286,8 +2031,7 @@ class MainWindow(QMainWindow):
             if tk in existing_tgt:
                 continue
             existing_tgt.add(tk)
-            self.source_slots.append(None)
-            self.target_slots.append(tgt_path)
+            self.unpaired_targets.append(tgt_path)
             added_targets += 1
 
         if added_sources or added_targets or added_pairs:
@@ -2300,18 +2044,15 @@ class MainWindow(QMainWindow):
         return added_sources, added_targets, added_pairs
 
     def add_jobs(self, new_jobs: list[BatchJob]) -> None:
-        """Append ``new_jobs`` as aligned rows in Source/Target slots and the queue."""
+        """Append ``new_jobs`` directly to the Paired Transfer Queue."""
         if not new_jobs:
             return
-        self._normalize_slots()
         start_idx = len(self.jobs)
         for job in new_jobs:
-            self.source_slots.append(job.source_path)
-            self.target_slots.append(job.target_path)
-            if job.pair_pinned and job.source_path is not None and job.target_path is not None:
-                self._pinned_pairs.add(
-                    (norm_path_key(job.source_path), norm_path_key(job.target_path))
-                )
+            if job.source_path is not None:
+                self._remove_path_from_pool("source", job.source_path)
+            if job.target_path is not None:
+                self._remove_path_from_pool("target", job.target_path)
         self.jobs.extend(new_jobs)
         self._refresh_all_file_views()
         if self._current_job_index < 0:
@@ -2332,13 +2073,11 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Manifest Error", str(exc))
             return
         self.jobs = loaded
-        self.source_slots = [j.source_path for j in self.jobs]
-        self.target_slots = [j.target_path for j in self.jobs]
-        self._pinned_pairs = {
-            (norm_path_key(j.source_path), norm_path_key(j.target_path))
-            for j in self.jobs
-            if j.pair_pinned and j.source_path is not None and j.target_path is not None
-        }
+        for job in self.jobs:
+            if job.source_path is not None:
+                self._remove_path_from_pool("source", job.source_path)
+            if job.target_path is not None:
+                self._remove_path_from_pool("target", job.target_path)
         self._current_job_index = -1
         self._refresh_all_file_views()
         if self.jobs:
@@ -2417,16 +2156,7 @@ class MainWindow(QMainWindow):
         first_removed = rows[0]
         for r in reversed(rows):
             if 0 <= r < len(self.jobs):
-                job = self.jobs.pop(r)
-                slot_idx = self._find_slot_for_job(job)
-                if slot_idx >= 0:
-                    self.source_slots[slot_idx] = None
-                    self.target_slots[slot_idx] = None
-                if job.source_path is not None and job.target_path is not None:
-                    self._pinned_pairs.discard(
-                        (norm_path_key(job.source_path), norm_path_key(job.target_path))
-                    )
-        self._normalize_slots()
+                self.jobs.pop(r)
         self._current_job_index = -1
         self._refresh_all_file_views()
         if self.jobs:
@@ -2439,9 +2169,6 @@ class MainWindow(QMainWindow):
     _remove_selected_job = _remove_selected_jobs
 
     def _clear_all_jobs(self) -> None:
-        self.source_slots.clear()
-        self.target_slots.clear()
-        self._pinned_pairs.clear()
         self.jobs.clear()
         self._current_job_index = -1
         self._refresh_all_file_views()
@@ -2638,20 +2365,6 @@ class MainWindow(QMainWindow):
             return None
         return Path(cleaned).expanduser()
 
-    def _sync_current_job_to_slots(self, job: BatchJob) -> None:
-        """Ensure manual edits via load_source / load_target / clear stay synced in slots."""
-        self._normalize_slots()
-        idx = self._current_job_index
-        if idx < 0:
-            return
-        while len(self.source_slots) <= idx:
-            self.source_slots.append(None)
-        while len(self.target_slots) <= idx:
-            self.target_slots.append(None)
-        self.source_slots[idx] = job.source_path
-        self.target_slots[idx] = job.target_path
-        self._normalize_slots()
-
     def _clear_source(self, *, clear_text: bool = False) -> None:
         self._source_load_seq += 1
         self.source_path = None
@@ -2668,7 +2381,6 @@ class MainWindow(QMainWindow):
             cur.status = BatchJobStatus.PENDING
             cur.report = None
             cur.error = ""
-            self._sync_current_job_to_slots(cur)
             self._refresh_all_file_views()
         if clear_text:
             self.src_edit.clear()
@@ -2691,7 +2403,6 @@ class MainWindow(QMainWindow):
             cur.status = BatchJobStatus.PENDING
             cur.report = None
             cur.error = ""
-            self._sync_current_job_to_slots(cur)
             self._refresh_all_file_views()
         if clear_text:
             self.tgt_edit.clear()
@@ -2797,8 +2508,7 @@ class MainWindow(QMainWindow):
         if job.target_path is not None:
             job.pair_match_kind = PairMatchKind.MANUAL
             job.pair_pinned = True
-            self._pinned_pairs.add((norm_path_key(path), norm_path_key(job.target_path)))
-        self._sync_current_job_to_slots(job)
+        self._remove_path_from_pool("source", path)
 
         self.source_path = path
         self.source_password = password
@@ -2833,8 +2543,7 @@ class MainWindow(QMainWindow):
         if job.source_path is not None:
             job.pair_match_kind = PairMatchKind.MANUAL
             job.pair_pinned = True
-            self._pinned_pairs.add((norm_path_key(job.source_path), norm_path_key(path)))
-        self._sync_current_job_to_slots(job)
+        self._remove_path_from_pool("target", path)
 
         self.target_path = path
         self.target_password = password

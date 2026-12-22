@@ -988,30 +988,24 @@ def classify_file_pair(
     return PairMatchKind.MANUAL, sim
 
 
-def build_auto_paired_slots(
-    source_slots: Sequence[Path | None],
-    target_slots: Sequence[Path | None],
+def auto_pair_pools(
+    unpaired_sources: Sequence[Path],
+    unpaired_targets: Sequence[Path],
     *,
-    existing_jobs: Sequence[BatchJob] = (),
     fuzzy_threshold: float = 0.72,
     default_mapping_mode: BatchMappingMode = BatchMappingMode.IDENTITY,
     default_offset: int = 0,
     default_ranges: str = "",
-) -> tuple[list[Path | None], list[Path | None], list[BatchJob]]:
-    """Arrange Source and Target slots 1-to-1 with matched pairs first and blank spacers for leftovers.
+) -> tuple[list[BatchJob], list[Path], list[Path]]:
+    """Auto-pair files from unpaired Source and Target pools.
 
-    Returns ``(aligned_source_slots, aligned_target_slots, paired_jobs)`` where:
-      - Rows ``0..K-1`` hold matched pairs (pinned, exact, normalized, fuzzy).
-      - Remaining unmatched sources are placed on rows ``(src, None)``.
-      - Remaining unmatched targets are placed on rows ``(None, tgt)``.
+    Returns ``(paired_jobs, remaining_sources, remaining_targets)`` where matched
+    files are returned as ``BatchJob`` objects and unmatched files remain in
+    their respective lists in original order.
     """
-    sources = [p for p in source_slots if p is not None]
-    targets = [p for p in target_slots if p is not None]
-
     paired_jobs = auto_pair_files(
-        sources,
-        targets,
-        existing_jobs=existing_jobs,
+        unpaired_sources,
+        unpaired_targets,
         fuzzy_threshold=fuzzy_threshold,
         default_mapping_mode=default_mapping_mode,
         default_offset=default_offset,
@@ -1025,29 +1019,54 @@ def build_auto_paired_slots(
         norm_path_key(j.target_path) for j in paired_jobs if j.target_path is not None
     }
 
-    aligned_src: list[Path | None] = []
-    aligned_tgt: list[Path | None] = []
-    for job in paired_jobs:
-        aligned_src.append(job.source_path)
-        aligned_tgt.append(job.target_path)
-
-    seen_unpaired_src: set[str] = set()
-    for p in sources:
+    remaining_sources: list[Path] = []
+    seen_src: set[str] = set()
+    for p in unpaired_sources:
         k = norm_path_key(p)
-        if k not in paired_src_keys and k not in seen_unpaired_src:
-            seen_unpaired_src.add(k)
-            aligned_src.append(p)
-            aligned_tgt.append(None)
+        if k not in paired_src_keys and k not in seen_src:
+            seen_src.add(k)
+            remaining_sources.append(p)
 
-    seen_unpaired_tgt: set[str] = set()
-    for p in targets:
+    remaining_targets: list[Path] = []
+    seen_tgt: set[str] = set()
+    for p in unpaired_targets:
         k = norm_path_key(p)
-        if k not in paired_tgt_keys and k not in seen_unpaired_tgt:
-            seen_unpaired_tgt.add(k)
-            aligned_src.append(None)
-            aligned_tgt.append(p)
+        if k not in paired_tgt_keys and k not in seen_tgt:
+            seen_tgt.add(k)
+            remaining_targets.append(p)
 
-    return aligned_src, aligned_tgt, paired_jobs
+    return paired_jobs, remaining_sources, remaining_targets
+
+
+def pair_pools_in_order(
+    unpaired_sources: Sequence[Path],
+    unpaired_targets: Sequence[Path],
+    *,
+    default_mapping_mode: BatchMappingMode = BatchMappingMode.IDENTITY,
+    default_offset: int = 0,
+    default_ranges: str = "",
+) -> tuple[list[BatchJob], list[Path], list[Path]]:
+    """Pair unpaired Source and Target pools 1-to-1 in their current order.
+
+    Returns ``(paired_jobs, remaining_sources, remaining_targets)``.
+    """
+    count = min(len(unpaired_sources), len(unpaired_targets))
+    paired_jobs: list[BatchJob] = []
+    for s_path, t_path in zip(unpaired_sources[:count], unpaired_targets[:count]):
+        kind, conf = classify_file_pair(s_path, t_path)
+        paired_jobs.append(
+            BatchJob(
+                source_path=s_path,
+                target_path=t_path,
+                mapping_mode=default_mapping_mode,
+                offset=default_offset,
+                ranges=default_ranges,
+                pair_match_kind=kind,
+                pair_confidence=conf,
+                pair_pinned=(kind == PairMatchKind.MANUAL),
+            )
+        )
+    return paired_jobs, list(unpaired_sources[count:]), list(unpaired_targets[count:])
 
 
 @dataclass

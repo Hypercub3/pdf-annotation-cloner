@@ -6,12 +6,13 @@ from pathlib import Path
 
 from pdf_cloner.engine import (
     auto_pair_files,
-    build_auto_paired_slots,
+    auto_pair_pools,
     classify_file_pair,
     collect_dropped_files,
     compute_stem_similarity,
     extract_file_stem,
     normalize_book_stem,
+    pair_pools_in_order,
 )
 from pdf_cloner.models import BatchJob, BatchMappingMode, PairMatchKind
 
@@ -176,12 +177,13 @@ def test_collect_dropped_files_mixed_files_folders_dedup_and_recursion(tmp_path:
     assert unsup_t_rec == 2  # Notes.txt + Bundle.pdfclone.zip
 
 
-def test_build_auto_paired_slots_separates_unpaired_with_blank_spacers(tmp_path: Path) -> None:
+def test_auto_pair_pools_and_pair_in_order(tmp_path: Path) -> None:
     s1 = tmp_path / "Alpha (Finished).pdf"
     s2 = tmp_path / "Unmatched Source.pdf"
+    s3 = tmp_path / "Extra Source.pdf"
     t1 = tmp_path / "Alpha.pdf"
     t2 = tmp_path / "Unmatched Target.pdf"
-    for p in (s1, s2, t1, t2):
+    for p in (s1, s2, s3, t1, t2):
         p.write_bytes(b"%PDF-1.4\n%%EOF\n")
 
     kind_norm, _ = classify_file_pair(s1, t1)
@@ -189,12 +191,15 @@ def test_build_auto_paired_slots_separates_unpaired_with_blank_spacers(tmp_path:
     kind_man, _ = classify_file_pair(s2, t2)
     assert kind_man == PairMatchKind.MANUAL
 
-    src_slots, tgt_slots, jobs = build_auto_paired_slots([s2, s1], [t2, t1])
+    jobs, rem_src, rem_tgt = auto_pair_pools([s2, s1, s3], [t2, t1])
     assert len(jobs) == 1
-    assert len(src_slots) == len(tgt_slots) == 3
-    # Row 0: matched pair
-    assert src_slots[0] == s1 and tgt_slots[0] == t1
-    # Row 1: unpaired source with blank target slot
-    assert src_slots[1] == s2 and tgt_slots[1] is None
-    # Row 2: blank source slot with unpaired target
-    assert src_slots[2] is None and tgt_slots[2] == t2
+    assert jobs[0].source_path == s1 and jobs[0].target_path == t1
+    assert rem_src == [s2, s3]
+    assert rem_tgt == [t2]
+
+    ordered_jobs, rem_src2, rem_tgt2 = pair_pools_in_order(rem_src, rem_tgt)
+    assert len(ordered_jobs) == 1
+    assert ordered_jobs[0].source_path == s2 and ordered_jobs[0].target_path == t2
+    assert ordered_jobs[0].pair_match_kind == PairMatchKind.MANUAL
+    assert rem_src2 == [s3]
+    assert rem_tgt2 == []

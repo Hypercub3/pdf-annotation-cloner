@@ -465,23 +465,23 @@ class CollapsibleSection(QWidget):
         self.toggled.emit(not checked)
 
 
-SLOT_INDEX_ROLE = Qt.ItemDataRole.UserRole + 1
+POOL_INDEX_ROLE = Qt.ItemDataRole.UserRole + 1
 
 
 class FilePoolTable(QTableWidget):
-    """Multi-select, drag-and-drop file slot table for Source or Target files.
+    """Multi-select, drag-and-drop unpaired file pool table for Source or Target files.
 
     Supports:
       - Dropping external files and/or folders from Explorer to add files
-      - Dragging 1 or more rows up/down within the box to reorder and change 1-to-1 pairings
-      - Dragging a row onto the opposite box to line those two files up on the same row
+      - Dragging 1 or more rows up/down within the box to reorder unpaired files
+      - Dragging a row onto a row in the opposite box to pair those two files
       - Extended multi-selection, Delete key removal, Alt+Up/Down nudging, and context menus
-      - Resizable 2-column headers (File, Match) with double-click divider fit-to-content
+      - Resizable 2-column headers (File, Folder) with double-click divider fit-to-content
     """
 
-    files_dropped = Signal(list, int)  # (list[Path], drop_slot_index or -1)
-    rows_reordered = Signal(list, int)  # (list[int] slot indices, insert_before_slot_index)
-    cross_box_dropped = Signal(int, int)  # (other_slot_index, own_slot_index)
+    files_dropped = Signal(list)  # list[Path]
+    rows_reordered = Signal(list, int)  # (list[int] pool indices, insert_before_pool_index)
+    cross_box_dropped = Signal(int, int)  # (other_pool_index, own_pool_index)
     delete_requested = Signal()
     move_up_requested = Signal()
     move_down_requested = Signal()
@@ -500,7 +500,7 @@ class FilePoolTable(QTableWidget):
         self._cross_hover_row: int = -1
         self._reorder_enabled = True
 
-        self.setHorizontalHeaderLabels(["File", "Match"])
+        self.setHorizontalHeaderLabels(["File", "Folder"])
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -516,7 +516,7 @@ class FilePoolTable(QTableWidget):
         self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
 
-        configure_interactive_header(self, [185, 78], stretch_last=False)
+        configure_interactive_header(self, [185, 90], stretch_last=False)
 
     def set_reorder_enabled(self, enabled: bool) -> None:
         self._reorder_enabled = enabled
@@ -528,18 +528,18 @@ class FilePoolTable(QTableWidget):
         raw = item.data(Qt.ItemDataRole.UserRole)
         return Path(raw) if raw else None
 
-    def slot_index_for_row(self, row: int) -> int:
+    def pool_index_for_row(self, row: int) -> int:
         item = self.item(row, 0)
         if item is None:
             return row
-        val = item.data(SLOT_INDEX_ROLE)
+        val = item.data(POOL_INDEX_ROLE)
         return int(val) if val is not None else row
 
     def selected_row_indices(self) -> list[int]:
         return sorted({idx.row() for idx in self.selectionModel().selectedRows()})
 
-    def selected_slot_indices(self) -> list[int]:
-        return [self.slot_index_for_row(r) for r in self.selected_row_indices()]
+    def selected_pool_indices(self) -> list[int]:
+        return [self.pool_index_for_row(r) for r in self.selected_row_indices()]
 
     def selected_paths(self) -> list[Path]:
         out: list[Path] = []
@@ -551,7 +551,7 @@ class FilePoolTable(QTableWidget):
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # type: ignore[override]
         if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
-            if self.selected_slot_indices():
+            if self.selected_pool_indices():
                 self.delete_requested.emit()
                 event.accept()
                 return
@@ -567,13 +567,13 @@ class FilePoolTable(QTableWidget):
         super().keyPressEvent(event)
 
     def startDrag(self, supportedActions: Qt.DropAction) -> None:  # type: ignore[override]
-        if not self._reorder_enabled:
+        selected_indices = self.selected_pool_indices()
+        if not selected_indices:
             return
-        selected_slots = self.selected_slot_indices()
-        if not selected_slots:
+        if not self._reorder_enabled and len(selected_indices) != 1:
             return
         mime = QMimeData()
-        payload = json.dumps({"role": self.role, "slots": selected_slots}).encode("utf-8")
+        payload = json.dumps({"role": self.role, "indices": selected_indices}).encode("utf-8")
         mime.setData(POOL_MIME_TYPE, payload)
         drag = QDrag(self)
         drag.setMimeData(mime)
@@ -585,9 +585,9 @@ class FilePoolTable(QTableWidget):
         try:
             data = json.loads(bytes(mime.data(POOL_MIME_TYPE)).decode("utf-8"))
             role = str(data.get("role", ""))
-            slots = [int(x) for x in data.get("slots", [])]
-            if role in ("source", "target") and slots:
-                return role, slots
+            indices = [int(x) for x in data.get("indices", [])]
+            if role in ("source", "target") and indices:
+                return role, indices
         except Exception:  # noqa: BLE001
             return None
         return None
@@ -597,10 +597,10 @@ class FilePoolTable(QTableWidget):
             return True
         parsed = self._parse_pool_mime(mime)
         if parsed is not None:
-            other_role, slots = parsed
+            other_role, indices = parsed
             if other_role == self.role:
-                return self._reorder_enabled and len(slots) >= 1
-            return self._reorder_enabled and len(slots) == 1
+                return self._reorder_enabled and len(indices) >= 1
+            return len(indices) == 1
         return False
 
     def _compute_insert_row_and_y(self, y: int) -> tuple[int, int]:
@@ -646,7 +646,7 @@ class FilePoolTable(QTableWidget):
         pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
         parsed = self._parse_pool_mime(mime)
         if parsed is not None:
-            other_role, _slots = parsed
+            other_role, _indices = parsed
             if other_role == self.role:
                 _ins, line_y = self._compute_insert_row_and_y(pos.y())
                 self._drop_indicator_y = line_y
@@ -671,37 +671,35 @@ class FilePoolTable(QTableWidget):
 
         parsed = self._parse_pool_mime(mime)
         if parsed is not None:
-            other_role, slots = parsed
+            other_role, indices = parsed
             if other_role == self.role:
                 if not self._reorder_enabled:
                     event.ignore()
                     return
                 ins_row, _ = self._compute_insert_row_and_y(pos.y())
                 if ins_row < self.rowCount():
-                    insert_slot = self.slot_index_for_row(ins_row)
+                    insert_idx = self.pool_index_for_row(ins_row)
                 elif self.rowCount() > 0:
-                    insert_slot = self.slot_index_for_row(self.rowCount() - 1) + 1
+                    insert_idx = self.pool_index_for_row(self.rowCount() - 1) + 1
                 else:
-                    insert_slot = 0
-                self.rows_reordered.emit(slots, insert_slot)
+                    insert_idx = 0
+                self.rows_reordered.emit(indices, insert_idx)
                 event.acceptProposedAction()
                 return
 
-            # Cross-box drag: line dragged file up with the row dropped onto
+            # Cross-box drag: pair dragged file with the row dropped onto
             target_row = self.rowAt(pos.y())
             if target_row < 0:
                 event.ignore()
                 return
-            own_slot = self.slot_index_for_row(target_row)
-            self.cross_box_dropped.emit(slots[0], own_slot)
+            own_idx = self.pool_index_for_row(target_row)
+            self.cross_box_dropped.emit(indices[0], own_idx)
             event.acceptProposedAction()
             return
 
         paths = extract_paths_from_mime(mime)
         if paths:
-            drop_row = self.rowAt(pos.y())
-            drop_slot = self.slot_index_for_row(drop_row) if drop_row >= 0 else -1
-            self.files_dropped.emit(paths, drop_slot)
+            self.files_dropped.emit(paths)
             event.acceptProposedAction()
             return
 
